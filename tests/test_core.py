@@ -1,0 +1,429 @@
+import contextlib
+import errno
+import io
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scenesorter import core
+from scenesorter.cli import main as cli_main
+from scenesorter.core import Config, clean_name, run
+from helpers import flac, id3v2, make_release
+
+SCENE = "Artist_Name-Some_Album_Title-WEB-2012-GRP"
+
+
+def names(path):
+    return sorted(p.name for p in Path(path).iterdir())
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "music"
+        self.root.mkdir()
+        self.addCleanup(self._tmp.cleanup)
+
+    def sort(self, *modes, symlink=False, dry_run=False, **kw):
+        config = Config(source=self.root, modes=list(modes), symlink=symlink, **kw)
+        return run(config, dry_run=dry_run)
+
+
+class DetectionTests(Base):
+    def test_names_with_spaces_or_short_are_not_releases(self):
+        make_release(self.root, "Some Folder With Spaces-2012-GRP")
+        make_release(self.root, "short-2012")
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual(len(plans[0].items), 0)
+
+    def test_zero_byte_only_release_is_ignored(self):
+        make_release(self.root, SCENE, {"01.mp3": 0, "02.flac": 0})
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual(len(plans[0].items), 0)
+
+    def test_zero_byte_file_next_to_real_file_does_not_matter(self):
+        make_release(self.root, SCENE, {"01.mp3": 0, "02.mp3": 50})
+        plans, result = self.sort("flat")
+        self.assertEqual(result.done, 1)
+
+    def test_nested_release_is_not_counted_twice(self):
+        outer = make_release(self.root, SCENE)
+        make_release(outer, "Inner_Folder_With_Long_Name-2011-GRP2")
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual([i.release.name for i in plans[0].items], [SCENE])
+
+    def test_cd_subfolders(self):
+        make_release(self.root, SCENE, subdir="CD1")
+        make_release(self.root, SCENE, subdir="CD2")
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual(len(plans[0].items), 1)
+
+    def test_releases_deep_in_the_tree(self):
+        deep = self.root / "a" / "b" / "c"
+        make_release(deep, SCENE)
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual(len(plans[0].items), 1)
+
+
+class ModeTests(Base):
+    def test_letters(self):
+        for name in ("Alpha_Release_Name-Album-2012-GRP", "alpha_other_release-Album-2013-GRP",
+                     "1990s_Collection_Mix-Album-1999-GRP", "VA-Some_Compilation-2012-GRP",
+                     "#weird_leading_character-2012-GRP"):
+            make_release(self.root, name)
+        self.sort("letters")
+        self.assertEqual(names(self.root / "MP3-ALPHABETICAL"), ["#", "0-9", "A", "VA"])
+        self.assertEqual(len(names(self.root / "MP3-ALPHABETICAL" / "A")), 2)
+
+    def test_year_includes_both_ends(self):
+        for year in (2013, 2012, 2006, 2000, 1999):
+            make_release(self.root, f"Artist_Name-Album_Title-WEB-{year}-GRP")
+        self.sort("year", year_start=2012, year_stop=2000)
+        self.assertEqual(names(self.root / "MP3-YEAR"), ["2000", "2006", "2012"])
+        self.assertTrue((self.root / "Artist_Name-Album_Title-WEB-2013-GRP").exists())
+
+    def test_year_range_given_in_wrong_order(self):
+        make_release(self.root, "Artist_Name-Album_Title-WEB-2005-GRP")
+        _, result = self.sort("year", year_start=2000, year_stop=2012)
+        self.assertEqual(result.done, 1)
+
+    def test_foreign_includes_ro(self):
+        for tag in core.FOREIGN_TAGS:
+            make_release(self.root, f"Artist_Name-Album_Title-{tag}-2012-GRP")
+        make_release(self.root, "Artist_Name-No_Doubt_Album-2012-GRP")
+        self.sort("foreign")
+        self.assertEqual(names(self.root / "MP3-FOREIGN"), sorted(core.FOREIGN_TAGS))
+        self.assertIn("RO", names(self.root / "MP3-FOREIGN"))
+
+    def test_type_first_match_only_one_folder(self):
+        make_release(self.root, "Artist_Name-Album_Title-LIVE-WEB-2012-GRP")
+        plans, _ = self.sort("type", dry_run=True)
+        self.assertEqual(len(plans[0].items), 1)
+
+    def test_type_not_taken_from_artist_name(self):
+        make_release(self.root, "Live-Some_Album_Title-2012-GRP")
+        plans, _ = self.sort("type", dry_run=True)
+        self.assertEqual((len(plans[0].items), plans[0].unmatched), (0, 1))
+
+    def test_group(self):
+        make_release(self.root, "Artist_Name-Album_Title-2012-ENTiTLED")
+        make_release(self.root, "Artist_Name-Other_Album_Title-2012-ENTiTLED")
+        self.sort("group")
+        self.assertEqual(len(names(self.root / "MP3-GROUP" / "ENTiTLED")), 2)
+
+    def test_genre_from_tag_nfo_and_fallback(self):
+        make_release(self.root, "Artist_One-Album_Title-WEB-2012-GRP",
+                     {"01.mp3": id3v2("Trance", "Artist One") + b"\x00" * 40})
+        make_release(self.root, "Artist_Two-Album_Title-WEB-2012-GRP",
+                     {"01.flac": flac(None, "Artist Two")}, nfo="Genre ....: House        \xb3\r\n")
+        make_release(self.root, "Artist_Three-Album_Title-WEB-2012-GRP", {"01.mp3": 80})
+        plans, result = self.sort("genre")
+        self.assertEqual(names(self.root / "MP3-GENRE"), ["House", "Trance"])
+        self.assertEqual(len(plans[0].warnings), 1)
+        self.assertTrue((self.root / "Artist_Three-Album_Title-WEB-2012-GRP").exists())
+
+    def test_unknown_tag_genre_uses_nfo(self):
+        make_release(self.root, "Artist_One-Album_Title-WEB-2012-GRP",
+                     {"01.mp3": id3v2("Other", "Artist One") + b"\x00" * 40}, nfo="Genre: Techno\r\n")
+        self.sort("genre")
+        self.assertEqual(names(self.root / "MP3-GENRE"), ["Techno"])
+
+    def test_genre_fallback_folder(self):
+        make_release(self.root, SCENE, {"01.mp3": 80})
+        self.sort("genre", genre_fallback="Unknown")
+        self.assertEqual(names(self.root / "MP3-GENRE"), ["Unknown"])
+
+    def test_genre_case_is_merged(self):
+        make_release(self.root, "Artist_One-Album_Title-WEB-2012-GRP", {"01.flac": flac("trance", "A")})
+        make_release(self.root, "Artist_Two-Album_Title-WEB-2012-GRP", {"01.flac": flac("Trance", "B")})
+        self.sort("genre")
+        self.assertEqual(len(names(self.root / "MP3-GENRE")), 1)
+
+    def test_genre_taken_from_a_later_tagged_file(self):
+        make_release(self.root, SCENE, {"01.mp3": 80, "02.mp3": id3v2("Jazz", "X") + b"\x00" * 40})
+        self.sort("genre")
+        self.assertEqual(names(self.root / "MP3-GENRE"), ["Jazz"])
+
+    def test_artist_from_tag_and_from_name(self):
+        make_release(self.root, "Artist_One-Album_Title-WEB-2012-GRP",
+                     {"01.flac": flac("Pop", "Tag Artist")})
+        make_release(self.root, "Name_Artist-Album_Title-WEB-2012-GRP", {"01.mp3": 80})
+        self.sort("artist")
+        self.assertEqual(names(self.root / "MP3-ARTIST"), ["Name.Artist", "Tag.Artist"])
+
+    def test_flat(self):
+        make_release(self.root / "x", SCENE)
+        make_release(self.root / "y", "Other_Artist-Other_Album-2012-GRP")
+        self.sort("flat")
+        self.assertEqual(len(names(self.root / "MP3-UNSORTED")), 2)
+
+
+class SafetyTests(Base):
+    def test_rerun_does_not_touch_own_output(self):
+        make_release(self.root, SCENE)
+        self.sort("letters")
+        plans, result = self.sort("flat", dry_run=True)  # sorted release lives in MP3-ALPHABETICAL
+        self.assertEqual(len(plans[0].items), 0)
+        plans, result = self.sort("letters")
+        self.assertEqual((result.done, len(plans[0].items)), (0, 0))
+
+    def test_whole_tree_with_existing_output_folders(self):
+        make_release(self.root / "MP3-GENRE" / "Trance", SCENE)
+        make_release(self.root, "Other_Artist-Other_Album-2012-GRP")
+        plans, _ = self.sort("letters", dry_run=True)
+        self.assertEqual([i.release.name for i in plans[0].items], ["Other_Artist-Other_Album-2012-GRP"])
+
+    def test_target_exists_is_skipped_not_overwritten(self):
+        make_release(self.root, SCENE)
+        make_release(self.root / "MP3-ALPHABETICAL" / "A", SCENE, {"keep.mp3": 7})
+        _, result = self.sort("letters")
+        self.assertEqual((result.done, result.skipped_exists), (0, 1))
+        self.assertTrue((self.root / SCENE / "01-track.mp3").exists())
+        self.assertTrue((self.root / "MP3-ALPHABETICAL" / "A" / SCENE / "keep.mp3").exists())
+
+    def test_dry_run_changes_nothing(self):
+        make_release(self.root, SCENE)
+        plans, result = self.sort("letters", dry_run=True)
+        self.assertEqual(len(plans[0].items), 1)
+        self.assertEqual(names(self.root), [SCENE])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlink_mode_and_multiple_modes(self):
+        make_release(self.root, SCENE)
+        _, result = self.sort("letters", "year", "group", symlink=True)
+        self.assertEqual(result.done, 3)
+        link = self.root / "MP3-YEAR" / "2012" / SCENE
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((self.root / SCENE / "01-track.mp3").exists())  # originals stay in place
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlink_loop_does_not_hang_and_links_are_not_followed(self):
+        make_release(self.root, SCENE)
+        os.symlink(self.root, self.root / "loop", target_is_directory=True)
+        os.symlink(self.root, self.root / "Loop_Link_To_The_Root_Folder-2012-GRP", target_is_directory=True)
+        plans, _ = self.sort("flat", dry_run=True)
+        self.assertEqual([i.release.name for i in plans[0].items], [SCENE])
+
+    def test_multiple_modes_with_move_are_refused(self):
+        make_release(self.root, SCENE)
+        with self.assertRaises(ValueError):
+            self.sort("letters", "year")
+
+    def test_bad_source(self):
+        with self.assertRaises(ValueError):
+            run(Config(source=self.root / "missing", modes=["flat"]))
+
+    def test_disk_full_before_start_changes_nothing(self):
+        make_release(self.root, SCENE)
+        usage = mock.Mock(free=1024)
+        with mock.patch.object(core.shutil, "disk_usage", return_value=usage):
+            _, result = self.sort("letters")
+        self.assertTrue(result.stopped)
+        self.assertIn("Not enough free space", result.errors[0])
+        self.assertEqual(names(self.root), [SCENE])
+
+    def test_disk_full_during_move_stops_cleanly(self):
+        for i in range(3):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        calls = []
+
+        def fail(*args, **kwargs):
+            calls.append(args)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(core.os, "rename", side_effect=fail):
+            _, result = self.sort("letters")
+        self.assertTrue(result.stopped)
+        self.assertEqual(len(calls), 1)  # stopped at the first failure
+        self.assertTrue(any("STOPPED" in e for e in result.errors))
+        self.assertEqual(len([n for n in names(self.root) if n.startswith("Artist_")]), 3)
+
+    def test_cross_device_move_without_enough_space_fails_only_that_release(self):
+        make_release(self.root, SCENE, {"01.mp3": 5000})
+        usage = mock.Mock(free=core.MIN_FREE_BYTES + 10)
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "disk_usage", return_value=usage):
+            _, result = self.sort("letters")
+        self.assertEqual(result.failed, 1)
+        self.assertTrue((self.root / SCENE / "01.mp3").exists())
+        self.assertFalse((self.root / "MP3-ALPHABETICAL" / "A" / SCENE).exists())
+
+    def test_interrupted_copy_is_cleaned_up_and_source_kept(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+
+        def broken_copytree(src, dst, **kwargs):
+            os.makedirs(dst)
+            (Path(dst) / "partial.mp3").write_bytes(b"x")
+            raise OSError(errno.EIO, "I/O error")
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "copytree", side_effect=broken_copytree):
+            _, result = self.sort("letters")
+        self.assertEqual(result.failed, 1)
+        self.assertTrue((self.root / SCENE / "01.mp3").exists())
+        out = self.root / "MP3-ALPHABETICAL" / "A"
+        self.assertEqual(list(out.iterdir()) if out.exists() else [], [])  # no partial folder either
+
+    def test_ctrl_c_during_copy_cleans_up(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+
+        def interrupted(src, dst, **kwargs):
+            os.makedirs(dst)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "copytree", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sort("letters")
+        self.assertTrue((self.root / SCENE / "01.mp3").exists())
+        out = self.root / "MP3-ALPHABETICAL" / "A"
+        self.assertEqual(list(out.iterdir()) if out.exists() else [], [])
+
+    def test_cross_device_move_copies_then_removes_source(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+        (self.root / SCENE / "CD2").mkdir()
+        (self.root / SCENE / "CD2" / "02.mp3").write_bytes(b"x" * 100)
+        with mock.patch.object(core, "_same_device", return_value=False):
+            _, result = self.sort("letters")
+        self.assertEqual(result.done, 1)
+        moved = self.root / "MP3-ALPHABETICAL" / "A" / SCENE
+        self.assertTrue((moved / "CD2" / "02.mp3").exists())
+        self.assertFalse((self.root / SCENE).exists())
+
+    def test_finished_copy_is_kept_when_source_cannot_be_removed(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+        real_rmtree = core.shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name == SCENE:
+                if kwargs.get("ignore_errors"):
+                    return
+                raise OSError(errno.EACCES, "denied")
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "rmtree", side_effect=rmtree):
+            _, result = self.sort("letters")
+        self.assertTrue((self.root / "MP3-ALPHABETICAL" / "A" / SCENE / "01.mp3").exists())
+        self.assertTrue(any("could not be fully removed" in e for e in result.errors))
+
+    def test_stop_during_copy_leaves_source_complete(self):
+        make_release(self.root, SCENE, {"01.mp3": 100, "02.mp3": 100})
+        cancel = threading.Event()
+        real_copy2 = core.shutil.copy2
+
+        def copy_then_stop(src, dst, **kwargs):
+            cancel.set()
+            return real_copy2(src, dst, **kwargs)
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "copy2", side_effect=copy_then_stop):
+            _, result = run(Config(source=self.root, modes=["letters"]), cancel=cancel)
+        self.assertTrue(result.stopped)
+        self.assertTrue((self.root / SCENE / "02.mp3").exists())
+        out = self.root / "MP3-ALPHABETICAL" / "A"
+        self.assertEqual(list(out.iterdir()) if out.exists() else [], [])
+
+    def test_cancel(self):
+        make_release(self.root, SCENE)
+        cancel = threading.Event()
+        cancel.set()
+        _, result = run(Config(source=self.root, modes=["letters"]), cancel=cancel)
+        self.assertTrue(result.stopped)
+        self.assertEqual(names(self.root), [SCENE])
+
+    def test_permission_error_on_one_release_does_not_stop_others(self):
+        make_release(self.root, "Artist_Number1-Album_Title-WEB-2012-GRP")
+        make_release(self.root, "Artist_Number2-Album_Title-WEB-2012-GRP")
+        real = os.rename
+        state = {"n": 0}
+
+        def flaky(src, dst):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise PermissionError(errno.EACCES, "Access denied")
+            return real(src, dst)
+
+        with mock.patch.object(core.os, "rename", side_effect=flaky):
+            _, result = self.sort("letters")
+        self.assertEqual((result.done, result.failed), (1, 1))
+
+
+class NameTests(unittest.TestCase):
+    def test_clean_name(self):
+        self.assertEqual(clean_name("AC/DC"), "AC-DC")
+        self.assertEqual(clean_name("Daft Punk"), "Daft.Punk")
+        self.assertEqual(clean_name("Trailing dot. "), "Trailing.dot")
+        self.assertEqual(clean_name("CON"), "_CON")
+        self.assertEqual(clean_name("nul.txt"), "_nul.txt")
+        self.assertEqual(clean_name('a<b>c:d"e|f?g*h'), "a-b-c-d-e-f-g-h")
+        self.assertEqual(len(clean_name("x" * 300)), 100)
+        self.assertEqual(clean_name("  "), "")
+
+
+class CliTests(Base):
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cli_main([str(a) for a in args])
+        return code, out.getvalue()
+
+    def test_preview_then_apply(self):
+        make_release(self.root, SCENE)
+        code, text = self.run_cli(self.root, "-m", "letters")
+        self.assertEqual(code, 0)
+        self.assertIn("Preview only", text)
+        self.assertEqual(names(self.root), [SCENE])
+        code, text = self.run_cli(self.root, "-m", "letters", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("Done: 1", text)
+        self.assertEqual(names(self.root), ["MP3-ALPHABETICAL"])
+
+    def test_years_option_and_errors(self):
+        make_release(self.root, "Artist_Name-Album_Title-WEB-2000-GRP")
+        code, text = self.run_cli(self.root, "-m", "year", "-y", "2012-2000", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("Done: 1", text)
+        with self.assertRaises(SystemExit):
+            self.run_cli(self.root, "-m", "year", "-y", "abc")
+        code, _ = self.run_cli(self.root, "-m", "letters", "-m", "year", "--apply")
+        self.assertEqual(code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TraversalTests(unittest.TestCase):
+    def test_audio_files_depth_is_capped_and_stop_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for i in range(30):
+                path = path / f"d{i}"
+            path.mkdir(parents=True)
+            (path / "deep.mp3").write_bytes(b"x" * 10)
+            self.assertEqual(core.audio_files(Path(tmp)), [])  # deeper than MAX_DEPTH
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(core.Cancelled):
+                core.audio_files(Path(tmp), cancel=cancel)
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX symlinks")
+    def test_symlink_loop_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / SCENE
+            release.mkdir()
+            (release / "01.mp3").write_bytes(b"x" * 10)
+            os.symlink(release, release / "LOOP", target_is_directory=True)
+            self.assertEqual(len(core.audio_files(release)), 1)
+            self.assertEqual(core.directory_size(release), 10)
+
+    def test_nfo_limit_is_enforced_inside_one_folder(self):
+        from scenesorter import nfo
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(50):
+                (Path(tmp) / f"{i:02d}.nfo").write_text("x")
+            self.assertEqual(len(nfo._find_nfos(Path(tmp))), nfo.MAX_NFO_FILES)
