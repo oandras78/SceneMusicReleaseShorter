@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scene-mp3-sorter"
+version = "2.14"
+description = "Sort scene music releases (mp3, flac ...) by letter, type, group, year, genre, artist or country. Move folders or create symbolic links."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+
+[project.optional-dependencies]
+tags = ["mutagen>=1.45"]   # genre/artist of m4a, ogg, opus, wma, ape, wv ...
+
+[project.scripts]
+scenesorter = "scenesorter.cli:main"
+
+[project.gui-scripts]
+scenesorter-gui = "scenesorter.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
