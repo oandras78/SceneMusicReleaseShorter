@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from .fsutil import MAX_DEPTH, is_link_dir
+from .fsutil import MAX_DEPTH, extended, is_link_dir
 from .tags import is_unknown_genre
 
 MAX_NFO_BYTES = 512 * 1024
@@ -40,7 +40,7 @@ def _find_nfos(release: Path, cancel: Optional[threading.Event] = None) -> list:
             raise Cancelled()
         current, depth = stack.pop()
         try:
-            with os.scandir(current) as entries:
+            with os.scandir(extended(current)) as entries:
                 subdirs = []
                 for entry in sorted(entries, key=lambda e: e.name.lower()):
                     if entry.is_dir(follow_symlinks=False):

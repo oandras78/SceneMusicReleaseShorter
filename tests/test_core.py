@@ -255,7 +255,7 @@ class SafetyTests(Base):
         make_release(self.root, SCENE, {"01.mp3": 100})
 
         def broken_copytree(src, dst, **kwargs):
-            os.makedirs(dst)
+            os.makedirs(dst, exist_ok=True)
             (Path(dst) / "partial.mp3").write_bytes(b"x")
             raise OSError(errno.EIO, "I/O error")
 
@@ -271,13 +271,15 @@ class SafetyTests(Base):
         make_release(self.root, SCENE, {"01.mp3": 100})
 
         def interrupted(src, dst, **kwargs):
-            os.makedirs(dst)
+            os.makedirs(dst, exist_ok=True)
             raise KeyboardInterrupt()
 
         with mock.patch.object(core, "_same_device", return_value=False), \
                 mock.patch.object(core.shutil, "copytree", side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                self.sort("letters")
+            _, result = self.sort("letters")
+        self.assertTrue(result.stopped)
+        self.assertTrue(any("Ctrl+C" in e for e in result.errors))
+        self.assertTrue(any("Cut off while handling" in e for e in result.errors))
         self.assertTrue((self.root / SCENE / "01.mp3").exists())
         out = self.root / "MP3-ALPHABETICAL" / "A"
         self.assertEqual(list(out.iterdir()) if out.exists() else [], [])
@@ -427,3 +429,177 @@ class TraversalTests(unittest.TestCase):
             for i in range(50):
                 (Path(tmp) / f"{i:02d}.nfo").write_text("x")
             self.assertEqual(len(nfo._find_nfos(Path(tmp))), nfo.MAX_NFO_FILES)
+
+
+class ScanAndKeyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "src"
+        self.root.mkdir()
+
+    def test_separate_destination_inside_source_is_not_scanned(self):
+        make_release(self.root, SCENE)
+        dest = self.root / "CustomOutput"
+        make_release(dest, "Other_Artist-Other_Album-WEB-2011-GRP")
+        found = [p.name for p in core.scan_releases(Config(source=self.root, modes=["letters"], dest=dest))]
+        self.assertEqual(found, [SCENE])
+
+    def test_accented_first_letter_sorts_with_base_letter(self):
+        self.assertEqual(core.key_letters("Édesanyam-Album_Cime-WEB-2012-GRP"), "E")
+        self.assertEqual(core.key_letters("Örökké-Album_Cime-WEB-2012-GRP"), "O")
+
+    def test_year_prefers_own_segment_over_title_year(self):
+        config = Config(source=self.root, modes=["year"])
+        self.assertEqual(core.key_year("Band-Best_Of_1999_Remaster-WEB-2012-GRP", config), "2012")
+        self.assertEqual(core.key_year("Band-Best_Of_1999-GRP12345", config), "1999")
+
+    def test_genre_is_what_most_files_agree_on(self):
+        make_release(self.root, SCENE, {"01.mp3": id3v2("Rock", "A"), "02.mp3": id3v2("Trance", "A"),
+                                        "03.mp3": id3v2("Trance", "A")})
+        plans, _ = run(Config(source=self.root, modes=["genre"]), dry_run=True)
+        self.assertEqual(plans[0].items[0].target.parent.name, "Trance")
+
+    def test_various_artists_fallback(self):
+        make_release(self.root, "VA-Mixed_Album-WEB-2012-GRP")
+        plans, _ = run(Config(source=self.root, modes=["artist"]), dry_run=True)
+        self.assertEqual(plans[0].items[0].target.parent.name, "Various.Artists")
+
+    def test_empty_folders_are_removed_after_a_failed_move(self):
+        make_release(self.root, SCENE)
+        with mock.patch.object(core, "_move", side_effect=OSError(errno.EIO, "I/O error")):
+            plans, result = run(Config(source=self.root, modes=["letters"]))
+        self.assertEqual(result.failed, 1)
+        self.assertFalse((self.root / "MP3-ALPHABETICAL").exists())
+
+    def test_stop_report_names_what_was_not_processed(self):
+        for i in range(3):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        cancel = threading.Event()
+        real = core._apply
+        calls = []
+
+        def apply_then_stop(*args, **kwargs):
+            calls.append(1)
+            real(*args, **kwargs)
+            cancel.set()
+
+        with mock.patch.object(core, "_apply", side_effect=apply_then_stop):
+            _, result = run(Config(source=self.root, modes=["letters"]), cancel=cancel)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any("Last release finished" in e for e in result.errors))
+        self.assertTrue(any("2 release(s) were not processed" in e for e in result.errors))
+
+    def test_two_partial_folders_never_share_a_name(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+        names_seen = []
+        real = core.tempfile.mkdtemp
+
+        def spy(**kwargs):
+            path = real(**kwargs)
+            names_seen.append(path)
+            return path
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.tempfile, "mkdtemp", side_effect=spy):
+            run(Config(source=self.root, modes=["letters"]))
+        self.assertEqual(len(names_seen), 1)
+        self.assertTrue(Path(names_seen[0]).name.endswith(".partial"))
+        self.assertNotEqual(Path(names_seen[0]).name, f".{SCENE}.partial")  # random part, no fixed name
+
+    def test_undeletable_half_copy_is_reported(self):
+        make_release(self.root, SCENE, {"01.mp3": 100})
+
+        def broken_copytree(src, dst, **kwargs):
+            (Path(dst) / "x.mp3").write_bytes(b"x")
+            raise OSError(errno.EIO, "I/O error")
+
+        with mock.patch.object(core, "_same_device", return_value=False), \
+                mock.patch.object(core.shutil, "copytree", side_effect=broken_copytree), \
+                mock.patch.object(core.shutil, "rmtree"):  # cleanup "fails" silently
+            _, result = run(Config(source=self.root, modes=["letters"]))
+        self.assertTrue(any("half copy could not be deleted" in e for e in result.errors))
+
+
+class StartupAndNestingTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "src"
+        self.root.mkdir()
+
+    def test_cli_launcher_runs_from_a_source_checkout(self):
+        import subprocess
+        import sys
+        project = Path(__file__).resolve().parent.parent
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        done = subprocess.run([sys.executable, str(project / "launcher_cli.py"), "--version"],
+                              cwd=self._tmp.name, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("scenesorter", done.stdout)
+
+    def test_destination_inside_a_release_is_refused(self):
+        make_release(self.root, SCENE)
+        with self.assertRaises(ValueError):
+            run(Config(source=self.root, modes=["letters"], dest=self.root / SCENE / "Output"), dry_run=True)
+        self.assertEqual(names(self.root), [SCENE])
+
+    def test_progress_reports_finished_items(self):
+        for i in range(3):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        seen = []
+        run(Config(source=self.root, modes=["letters"]), progress=lambda d, t, m: seen.append((d, t)) if t else None)
+        self.assertEqual(seen[0], (0, 3))      # nothing finished when the first item starts
+        self.assertEqual(seen[-1], (3, 3))     # 100% only after the last one is done
+
+    def test_ctrl_c_while_planning_is_reported(self):
+        make_release(self.root, SCENE)
+        with mock.patch.object(core, "build_plan", side_effect=KeyboardInterrupt()):
+            _, result = run(Config(source=self.root, modes=["letters"]))
+        self.assertTrue(result.stopped)
+        self.assertTrue(any("while scanning" in e for e in result.errors))
+        self.assertEqual(names(self.root), [SCENE])
+
+
+class CliStopTests(unittest.TestCase):
+    def test_interrupted_preview_is_not_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_release(Path(tmp), SCENE)
+            err = io.StringIO()
+            with mock.patch.object(core, "build_plan", side_effect=KeyboardInterrupt()), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = cli_main([tmp, "-m", "letters"])
+        self.assertEqual(code, 130)
+        self.assertIn("incomplete", err.getvalue())
+
+
+class LateStopAndPathTests(unittest.TestCase):
+    def test_stop_after_the_last_file_is_copied_keeps_the_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            cancel = threading.Event()
+            real_copytree = core.shutil.copytree
+
+            def copy_then_stop(*args, **kwargs):
+                result = real_copytree(*args, **kwargs)
+                cancel.set()  # Stop arrives right when the copy has finished
+                return result
+
+            with mock.patch.object(core, "_same_device", return_value=False), \
+                    mock.patch.object(core.shutil, "copytree", side_effect=copy_then_stop):
+                _, result = run(Config(source=root, modes=["letters"]), cancel=cancel)
+            self.assertTrue(result.stopped)
+            self.assertTrue((root / SCENE / "01.mp3").exists())
+            out = root / "MP3-ALPHABETICAL" / "A"
+            self.assertEqual(list(out.iterdir()) if out.exists() else [], [])
+
+    def test_extended_path_uses_the_absolute_length(self):
+        from scenesorter import fsutil
+        with mock.patch.object(fsutil.os, "name", "nt"), \
+                mock.patch.object(fsutil.os.path, "abspath", return_value="C:\\" + "a" * 250), \
+                mock.patch.object(fsutil.os, "fspath", return_value="short"):
+            self.assertTrue(fsutil.extended("short").startswith("\\\\?\\C:\\"))
+        with mock.patch.object(fsutil.os, "name", "nt"), \
+                mock.patch.object(fsutil.os.path, "abspath", return_value="C:\\short"):
+            self.assertEqual(fsutil.extended("short"), "short")

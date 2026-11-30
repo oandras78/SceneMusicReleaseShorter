@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scene-mp3-sorter"
-version = "2.14"
+version = "2.20"
 description = "Sort scene music releases (mp3, flac ...) by letter, type, group, year, genre, artist or country. Move folders or create symbolic links."
 readme = "README.md"
 requires-python = ">=3.9"

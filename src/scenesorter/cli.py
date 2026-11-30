@@ -77,6 +77,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     if sys.stderr.isatty():
         print(file=sys.stderr)
+    if not args.apply and result.stopped:
+        for error in result.errors:
+            print(f"! {error}", file=sys.stderr)
+        print("The preview is incomplete.", file=sys.stderr)
+        return 130 if any("Ctrl+C" in e for e in result.errors) else 1
     if not args.apply:
         for plan in plans:
             _print_plan(plan, args.verbose)

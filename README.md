@@ -72,7 +72,7 @@ Manual command (after `pip install pyinstaller`):
 pyinstaller --onefile --windowed --name SceneMp3Sorter --paths src launcher_gui.py
 ```
 
-On GitHub, the *build-windows-exe* workflow builds them too: run it from the Actions tab, or push a tag like `v2.14`
+On GitHub, the *build-windows-exe* workflow builds them too: run it from the Actions tab, or push a tag like `v2.20`
 and the exes are attached to the release.
 
 ## Use
@@ -112,6 +112,11 @@ Moving works with one mode at a time (the release leaves its place). With `--sym
 * Symbolic links need an NTFS drive on Windows, and either an administrator console or Developer Mode (Settings > For developers). macOS and Linux need nothing special.
 * Same-drive moves are instant renames; moving to another drive copies the data.
 * Folder names are written with dots instead of spaces (`Daft.Punk`), and the same genre/artist in different letter case ends up in one folder.
+* Genre mode takes the genre most of the first five files agree on. Year mode prefers a year that stands alone between dashes (`-2012-`) over a year inside the title. Accented first letters sort with their base letter (`E` for `É`).
+* The free-space check is made before a copy starts; if the disk fills up later, the copy is stopped and cleaned up. Every cross-drive copy goes into a uniquely named `.<name>.<random>.partial` folder first. A `.partial` folder that stays behind (power cut, killed process) is never mistaken for a release and can be deleted by hand.
+* Known limits: the country list for foreign mode is fixed (`SE DE PL NO DK FI NL FR CZ ES RU RO`); a release group name with a hyphen in it is not recognized; ID3 frames that are compressed or encrypted are skipped. Paths close to the Windows 260 character limit use the `\\?\` form, which has not been tried on a real Windows system yet.
+* From a source checkout you can also start the programs without installing anything: `python launcher_cli.py --help` and `python launcher_gui.py`.
+* The destination folder must not be inside a release folder; the program stops with a message before it changes anything.
 
 The icon is in `assets/` (`python tools/make_icon.py` redraws it, needs Pillow).
 

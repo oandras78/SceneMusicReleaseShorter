@@ -5,13 +5,16 @@ import errno
 import os
 import re
 import shutil
+import tempfile
 import threading
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import nfo
-from .fsutil import MAX_DEPTH, is_link, is_link_dir
+from .fsutil import MAX_DEPTH, extended, is_link, is_link_dir
 from .tags import is_unknown_genre, read_tags
 
 AUDIO_EXTENSIONS = {
@@ -83,7 +86,7 @@ def audio_files(directory: Path, limit: Optional[int] = None,
         _check(cancel)
         current, depth = stack.pop()
         try:
-            with os.scandir(current) as entries:
+            with os.scandir(extended(current)) as entries:
                 subdirs = []
                 for entry in sorted(entries, key=lambda e: e.name.lower()):
                     if entry.is_dir(follow_symlinks=False):
@@ -111,7 +114,7 @@ def directory_size(directory: Path, cancel: Optional[threading.Event] = None) ->
         _check(cancel)
         current, depth = stack.pop()
         try:
-            with os.scandir(current) as entries:
+            with os.scandir(extended(current)) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
                         if depth < MAX_DEPTH and not is_link_dir(entry):
@@ -190,16 +193,30 @@ def _check(cancel: Optional[threading.Event]) -> None:
 
 # -------------------------------------------------------------------- scanning
 
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        resolved = path.resolve()
+        base = folder.resolve()
+    except OSError:
+        return False
+    return resolved == base or base in resolved.parents
+
+
 def scan_releases(config: Config, cancel: Optional[threading.Event] = None) -> Iterator[Path]:
     """Yield release folders. Output folders, links and the insides of releases are never entered."""
     root = Path(config.source)
     excluded = {(config.dest_root / name).resolve() for name in MODES.values()}
+    try:
+        if config.dest_root.resolve() != root.resolve():
+            excluded.add(config.dest_root.resolve())  # a separate destination is never searched
+    except OSError:
+        pass
     stack = [root]
     while stack:
         _check(cancel)
         current = stack.pop()
         try:
-            with os.scandir(current) as entries:
+            with os.scandir(extended(current)) as entries:
                 subdirs = sorted((Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)),
                                  key=lambda p: p.name.lower())
         except OSError:
@@ -213,6 +230,9 @@ def scan_releases(config: Config, cancel: Optional[threading.Event] = None) -> I
             except OSError:
                 continue
             if is_release_name(sub.name) and audio_files(sub, limit=1, cancel=cancel):
+                if _inside(config.dest_root, sub):
+                    raise ValueError(f"The destination folder {config.dest_root} is inside the release "
+                                     f"{sub.name}. Choose a destination outside of every release.")
                 yield sub
             else:
                 stack.append(sub)
@@ -233,13 +253,16 @@ def key_letters(name: str) -> Optional[str]:
     first = stripped[0]
     if first.isdigit():
         return "0-9"
-    return first.upper() if first.isalpha() else "#"
+    if not first.isalpha():
+        return "#"
+    base = unicodedata.normalize("NFD", first)[0]  # É -> E, Ö -> O: accented letters sort with their base letter
+    return base.upper() if base.isalpha() else first.upper()
 
 
 def key_group(name: str) -> Optional[str]:
     parts = _segments(name)
     group = parts[-1].strip() if len(parts) > 1 else ""
-    return group if re.fullmatch(r"[A-Za-z0-9_.&!]{2,24}", group) else None
+    return group if re.fullmatch(r"[A-Za-z0-9_.&!~+]{2,32}", group) else None
 
 
 def key_type(name: str) -> Optional[str]:
@@ -261,9 +284,16 @@ def key_foreign(name: str) -> Optional[str]:
 
 
 def key_year(name: str, config: Config) -> Optional[str]:
-    years = [int(y) for y in YEAR_RE.findall(name)]
-    years = [y for y in years if config.year_stop <= y <= config.year_start]
-    return str(years[-1]) if years else None
+    def allowed(values: List[int]) -> List[int]:
+        return [y for y in values if config.year_stop <= y <= config.year_start]
+
+    # Scene names put the release year in a segment of its own (Artist-Album-WEB-2012-GRP);
+    # years inside the title (remasters, "Best of 1999") only count when there is no such segment.
+    own = allowed([int(part) for part in _segments(name)[1:-1] if YEAR_RE.fullmatch(part)])
+    if own:
+        return str(own[-1])
+    anywhere = allowed([int(y) for y in YEAR_RE.findall(name)])
+    return str(anywhere[-1]) if anywhere else None
 
 
 # ------------------------------------------------------------------------ plan
@@ -315,12 +345,15 @@ def build_plan(config: Config, mode: str, cancel: Optional[threading.Event] = No
 
 def _genre_key(release: Path, config: Config, plan: Plan,
                cancel: Optional[threading.Event] = None) -> Optional[str]:
-    genre = ""
+    votes: Counter = Counter()
+    shown: Dict[str, str] = {}
     for audio in audio_files(release, limit=5, cancel=cancel):
         tag = read_tags(audio).genre
         if not is_unknown_genre(tag):
-            genre = tag
-            break
+            votes[tag.lower()] += 1
+            shown.setdefault(tag.lower(), tag)
+    # the genre most of the first files agree on; on a tie the first one found wins
+    genre = shown[votes.most_common(1)[0][0]] if votes else ""
     if not genre:
         genre = nfo.find_genre(release, cancel) or ""
     genre = clean_name(genre)
@@ -342,6 +375,8 @@ def _artist_key(release: Path, plan: Plan,
     artist = clean_name(artist)
     if not artist:  # scene names start with the artist: Artist_Name-Album-2012-GRP
         first = release.name.split("-")[0]
+        if first.upper() in ("VA", "VARIOUS", "VARIOUS_ARTISTS", "VARIOUS.ARTISTS"):
+            first = "Various Artists"
         artist = clean_name(first.replace("_", " "))
     if not artist:
         plan.warnings.append(f"No artist in tag or name: {release.name}")
@@ -368,7 +403,7 @@ def free_space_ok(path: Path) -> Tuple[bool, int]:
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     try:
-        free = shutil.disk_usage(probe).free
+        free = shutil.disk_usage(extended(probe)).free
     except OSError:
         return True, -1
     return free >= MIN_FREE_BYTES, free
@@ -378,6 +413,9 @@ def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None
             progress: Optional[ProgressFn] = None, result: Optional[Result] = None) -> Result:
     result = result or Result()
     total = len(plan.items)
+    index = 0
+    current = ""
+    last_done = ""
     try:
         ok, free = free_space_ok(config.dest_root)
         if not ok:
@@ -385,16 +423,48 @@ def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None
                            f"{MIN_FREE_BYTES // 1024 // 1024} MB needed). Nothing was changed.")
         for index, item in enumerate(plan.items, 1):
             _check(cancel)
+            current = item.release.name
             if progress:
-                progress(index, total, item.release.name)
+                progress(index - 1, total, current)  # items finished so far
+            before = result.done
             _apply(item, config, result, cancel)
-    except Cancelled:
-        result.stopped = True
-        result.errors.append("Stopped by user.")
+            if result.done > before:
+                last_done = current
+            if progress:
+                progress(index, total, current)
+            current = ""
+    except Cancelled as exc:
+        _stopped(result, "Stopped by user.", exc, current, last_done, total - index + (0 if current else 1))
+    except KeyboardInterrupt as exc:  # Ctrl+C in the command line version
+        _stopped(result, "Interrupted (Ctrl+C).", exc, current, last_done, total - index + (0 if current else 1))
     except DiskFull as exc:
         result.stopped = True
-        result.errors.append(f"STOPPED: {exc}")
+        result.errors.append(f"STOPPED: {exc}" + (f" {exc.leftover}" if getattr(exc, "leftover", "") else ""))
     return result
+
+
+def _stopped(result: Result, why: str, exc: BaseException, current: str, last_done: str, remaining: int) -> None:
+    """Say exactly where a stop happened: what finished, what was cut off, what was never started."""
+    result.stopped = True
+    result.errors.append(why)
+    if last_done:
+        result.errors.append(f"Last release finished: {last_done}")
+    if current:
+        result.errors.append(f"Cut off while handling: {current} (its original is intact)")
+    if getattr(exc, "leftover", ""):
+        result.errors.append(exc.leftover)
+    if remaining > 0:
+        result.errors.append(f"{remaining} release(s) were not processed.")
+
+
+def _prune_empty(directory: Path, stop: Path) -> None:
+    """Remove folders this run created for a release that then failed (only if still empty)."""
+    while directory != stop and stop in directory.parents:
+        try:
+            directory.rmdir()
+        except OSError:
+            return
+        directory = directory.parent
 
 
 def _apply(item: PlanItem, config: Config, result: Result,
@@ -406,33 +476,41 @@ def _apply(item: PlanItem, config: Config, result: Result,
         result.skipped_exists += 1
         return
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        Path(extended(target.parent)).mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         if _is_disk_full(exc):
             raise DiskFull(f"Disk is full while creating {target.parent}") from exc
         result.failed += 1
         result.errors.append(f"Cannot create folder {target.parent}: {exc}")
         return
+    succeeded = False
     try:
         if config.symlink:
-            os.symlink(source.resolve(), target, target_is_directory=True)
+            os.symlink(source.resolve(), extended(target), target_is_directory=True)
         else:
             leftover = _move(source, target, cancel)
             if leftover:
                 result.errors.append(leftover)
         result.done += 1
+        succeeded = True
     except (DiskFull, Cancelled):
         raise
     except NoRoom as exc:
         result.failed += 1
         result.errors.append(f"{source.name}: {exc}")
     except OSError as exc:
+        note = f" {exc.leftover}" if getattr(exc, "leftover", "") else ""
         if _is_disk_full(exc):
-            raise DiskFull(f"Disk is full while handling {source.name}") from exc
+            full = DiskFull(f"Disk is full while handling {source.name}")
+            full.leftover = note.strip()
+            raise full from exc
         result.failed += 1
         hint = " (symbolic links need administrator rights or Developer Mode on Windows)" \
             if config.symlink and os.name == "nt" else ""
-        result.errors.append(f"{source.name}: {exc}{hint}")
+        result.errors.append(f"{source.name}: {exc}{hint}{note}")
+    finally:
+        if not succeeded:
+            _prune_empty(target.parent, config.dest_root)
 
 
 def _copy_checking_cancel(cancel: Optional[threading.Event]):
@@ -442,39 +520,51 @@ def _copy_checking_cancel(cancel: Optional[threading.Event]):
     return copy
 
 
+def _remove_partial(partial: Path, exc: BaseException) -> None:
+    """Delete a half copy and make sure it is really gone; if not, tell the user where it is."""
+    shutil.rmtree(partial, ignore_errors=True)
+    if os.path.lexists(partial):
+        exc.leftover = f"A half copy could not be deleted, remove this folder by hand: {partial}"  # type: ignore[attr-defined]
+
+
 def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None) -> Optional[str]:
     """Move a release folder. Returns a warning if the copy succeeded but the source could not be removed.
 
-    On the same drive this is a rename. Between drives the folder is copied under a temporary
-    name next to the target and renamed into place only when the copy is complete, so an
-    interrupted copy (error, Stop, Ctrl+C) never leaves something that looks like a finished
-    release. The source is deleted only after that, and a finished copy is never deleted.
+    On the same drive this is a rename. Between drives the folder is copied into a uniquely named
+    temporary folder next to the target (two running copies of the program never share one) and
+    renamed into place only when the copy is complete, so an interrupted copy (error, Stop,
+    Ctrl+C) never leaves something that looks like a finished release. The source is deleted
+    only after that, and a finished copy is never deleted.
     """
     if _same_device(source, target.parent):
         try:
-            os.rename(source, target)  # instant, needs no extra space
+            os.rename(extended(source), extended(target))  # instant, needs no extra space
             return None
         except OSError as exc:
             if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
                 raise
     needed = directory_size(source, cancel)
-    free = shutil.disk_usage(target.parent).free
+    free = shutil.disk_usage(extended(target.parent)).free
     if free < needed + MIN_FREE_BYTES:
         raise NoRoom(f"not enough space to move {needed // 1024 // 1024} MB "
                      f"({free // 1024 // 1024} MB free), skipped")
-    partial = target.parent / f".{target.name}.partial"
-    shutil.rmtree(partial, ignore_errors=True)  # leftover of a killed earlier run
+    partial = Path(tempfile.mkdtemp(prefix=f".{target.name[:60]}.", suffix=".partial",
+                                    dir=extended(target.parent)))
     try:
-        shutil.copytree(source, partial, symlinks=True, copy_function=_copy_checking_cancel(cancel))
-        os.rename(partial, target)
-    except BaseException:  # includes Cancelled and KeyboardInterrupt; the source is still complete
-        shutil.rmtree(partial, ignore_errors=True)
+        shutil.copytree(extended(source), partial, symlinks=True, dirs_exist_ok=True,
+                        copy_function=_copy_checking_cancel(cancel))
+        _check(cancel)  # Stop pressed during the last file: do not finish the move
+        if os.path.lexists(target):  # somebody else created it while we were copying
+            raise FileExistsError(errno.EEXIST, "target appeared during the copy", str(target))
+        os.rename(partial, extended(target))
+    except BaseException as exc:  # includes Cancelled and KeyboardInterrupt; the source is still complete
+        _remove_partial(partial, exc)
         raise
     try:
-        shutil.rmtree(source)
+        shutil.rmtree(extended(source))
     except OSError as exc:
-        shutil.rmtree(source, ignore_errors=True)
-        if source.exists():
+        shutil.rmtree(extended(source), ignore_errors=True)
+        if os.path.lexists(source):
             return (f"{source.name}: copied to {target} but the original could not be fully removed "
                     f"({exc}). Delete it by hand.")
     return None
@@ -489,9 +579,12 @@ def run(config: Config, cancel: Optional[threading.Event] = None, progress: Opti
     for mode in config.modes:
         try:
             plan = build_plan(config, mode, cancel, progress)
-        except Cancelled:
+        except (Cancelled, KeyboardInterrupt) as exc:
             result.stopped = True
-            result.errors.append("Stopped by user.")
+            result.errors.append("Stopped by user." if isinstance(exc, Cancelled) else "Interrupted (Ctrl+C).")
+            result.errors.append(f"Stopped while scanning for mode '{mode}': nothing was changed for this mode"
+                                 + (f", {result.done} release(s) were already handled by earlier modes."
+                                    if result.done else "."))
             break
         plans.append(plan)
         if dry_run:

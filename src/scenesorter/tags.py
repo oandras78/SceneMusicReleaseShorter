@@ -1,17 +1,22 @@
 """Minimal audio tag reading (genre and artist only).
 
-MP3 (ID3v2.2/2.3/2.4 and ID3v1) and FLAC (Vorbis comment) are read with the
-built-in parsers below, so the common scene formats need no extra packages.
-Other formats (m4a, ogg, opus, wma, ape, wv ...) are read with ``mutagen`` when
+MP3 (ID3v2.2/2.3/2.4 and ID3v1), FLAC (Vorbis comment) and WAV (RIFF INFO or an
+embedded ID3 chunk) are read with the built-in parsers below, so the common scene formats
+need no extra packages. Whatever the built-in parser could not find (genre or artist) is
+filled in field by field from ``mutagen`` when it is installed. Other formats (m4a, ogg, opus, wma, ape, wv ...) are read with ``mutagen`` when
 it is installed (``pip install mutagen``); without it they simply have no tags.
 """
 from __future__ import annotations
 
+import io
+import os
 import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
+
+from .fsutil import extended
 
 ID3V1_GENRES = [
     "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop",
@@ -76,9 +81,10 @@ def _synchsafe(data: bytes) -> int:
     return value
 
 
-def _decode_text(data: bytes) -> str:
+def _decode_values(data: bytes) -> List[str]:
+    """All non-empty values of an ID3 text frame (a NUL separates several values)."""
     if not data:
-        return ""
+        return []
     encoding, body = data[0], data[1:]
     try:
         if encoding == 0:
@@ -91,7 +97,12 @@ def _decode_text(data: bytes) -> str:
             text = body.decode("utf-8")
     except UnicodeDecodeError:
         text = body.decode("latin-1", errors="replace")
-    return text.split("\x00")[0].strip()
+    return [part.strip() for part in text.split("\x00") if part.strip()]
+
+
+def _decode_text(data: bytes) -> str:
+    values = _decode_values(data)
+    return values[0] if values else ""
 
 
 def _read_id3v2(handle) -> Tags:
@@ -114,32 +125,62 @@ def _read_id3v2(handle) -> Tags:
         3: {"TCON": "genre", "TPE1": "artist", "TPE2": "albumartist"},
         4: {"TCON": "genre", "TPE1": "artist", "TPE2": "albumartist"},
     }[major]
-    found = {}
+    found: dict = {}
     head = 6 if major == 2 else 10
     idlen = 3 if major == 2 else 4
     while pos + head <= len(data):
         frame_id = data[pos:pos + idlen]
         if frame_id[:1] == b"\x00":
             break  # padding
-        raw_size = data[pos + idlen:pos + head - (0 if major == 2 else 2)]
         if major == 2:
-            frame_size = int.from_bytes(raw_size, "big")
+            frame_size = int.from_bytes(data[pos + 3:pos + 6], "big")
+            format_flags = 0
         elif major == 3:
-            frame_size = struct.unpack(">I", raw_size)[0]
+            frame_size = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+            format_flags = data[pos + 9]
         else:
-            frame_size = _synchsafe(raw_size)
+            frame_size = _synchsafe(data[pos + 4:pos + 8])
+            format_flags = data[pos + 9]
         body_start = pos + head
+        if frame_size <= 0 or body_start + frame_size > len(data):
+            break  # damaged frame: keep what was read so far, never run past the tag
         body = data[body_start:body_start + frame_size]
-        name = ids.get(frame_id.decode("latin-1", errors="replace"))
-        if name and name not in found:
-            found[name] = _decode_text(body)
         pos = body_start + frame_size
-        if frame_size <= 0:
+        name = ids.get(frame_id.decode("latin-1", errors="replace"))
+        if not name:
+            continue
+        body = _frame_payload(body, major, format_flags)
+        if body is None:
+            continue  # compressed or encrypted frame
+        found.setdefault(name, []).extend(_decode_values(body))
+    genre = ""
+    for value in found.get("genre", []):
+        candidate = normalize_genre(value)
+        if not is_unknown_genre(candidate):
+            genre = candidate
             break
-    return Tags(
-        genre=normalize_genre(found.get("genre", "")),
-        artist=found.get("artist") or found.get("albumartist", ""),
-    )
+    artists = found.get("artist") or found.get("albumartist") or [""]
+    return Tags(genre=genre, artist=artists[0])
+
+
+def _frame_payload(body: bytes, major: int, format_flags: int) -> Optional[bytes]:
+    """Apply the per-frame flags of ID3v2.3/2.4; None for frames that cannot be read (compressed, encrypted)."""
+    if major == 3:
+        if format_flags & 0xC0:  # compression, encryption
+            return None
+        if format_flags & 0x20:  # grouping identity byte
+            body = body[1:]
+        return body
+    if major == 4:
+        if format_flags & 0x0C:  # compression, encryption
+            return None
+        if format_flags & 0x40:  # grouping identity byte
+            body = body[1:]
+        if format_flags & 0x01:  # data length indicator
+            body = body[4:]
+        if format_flags & 0x02:  # unsynchronisation of this frame
+            body = body.replace(b"\xff\x00", b"\xff")
+    return body
 
 
 def _read_id3v1(handle, file_size: int) -> Tags:
@@ -153,6 +194,62 @@ def _read_id3v1(handle, file_size: int) -> Tags:
     index = block[127]
     genre = ID3V1_GENRES[index] if index < len(ID3V1_GENRES) else ""
     return Tags(genre=genre, artist=artist)
+
+
+# ----------------------------------------------------------------------- WAV
+
+def _riff_text(data: bytes) -> str:
+    data = data.split(b"\x00")[0]
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return data.decode("latin-1").strip()
+
+
+def _read_wav(handle) -> Tags:
+    """RIFF INFO (IART, IGNR) and an embedded ID3 chunk (``id3 ``), whichever the file has."""
+    head = handle.read(12)
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        return Tags()
+    riff_end = 8 + struct.unpack("<I", head[4:8])[0]  # nothing outside the declared RIFF block counts
+    info = Tags()
+    embedded = Tags()
+    for _ in range(2000):
+        position = handle.tell()
+        if position + 8 > riff_end:
+            break
+        chunk = handle.read(8)
+        if len(chunk) < 8:
+            break
+        chunk_id, length = chunk[:4], struct.unpack("<I", chunk[4:])[0]
+        padded = length + (length & 1)
+        if position + 8 + length > riff_end:
+            break  # chunk claims to reach past the end of the RIFF block: damaged, stop here
+        if chunk_id == b"LIST" and length >= 4 and length < 1024 * 1024:
+            body = handle.read(padded)
+            if body[:4] == b"INFO":
+                pos = 4
+                while pos + 8 <= len(body):
+                    sub_id, sub_len = body[pos:pos + 4], struct.unpack("<I", body[pos + 4:pos + 8])[0]
+                    if pos + 8 + sub_len > min(len(body), length):
+                        break  # sub-chunk reaches outside the INFO list: damaged, keep what was read
+                    text = _riff_text(body[pos + 8:pos + 8 + sub_len])
+                    if sub_id == b"IART" and text and not info.artist:
+                        info.artist = text
+                    elif sub_id == b"IGNR" and text and not info.genre:
+                        info.genre = normalize_genre(text)
+                    pos += 8 + sub_len + (sub_len & 1)
+        elif chunk_id.lower() == b"id3 " and length < 32 * 1024 * 1024:
+            embedded = _read_id3v2(io.BytesIO(handle.read(padded)))
+        else:
+            handle.seek(padded, 1)
+    return _merge(embedded, info)
+
+
+def _merge(primary: Tags, extra: Tags) -> Tags:
+    """Field by field: keep what ``primary`` found and only fill in what it is missing."""
+    genre = primary.genre if not is_unknown_genre(primary.genre) else extra.genre
+    return Tags(genre=genre, artist=primary.artist or extra.artist)
 
 
 # ---------------------------------------------------------------------- FLAC
@@ -210,7 +307,7 @@ def _read_mutagen(path: Path) -> Tags:
     except ImportError:
         return Tags()
     try:
-        audio = mutagen.File(str(path), easy=True)
+        audio = mutagen.File(extended(path), easy=True)
         if audio is None or not audio.tags:
             return Tags()
 
@@ -229,29 +326,35 @@ def _read_mutagen(path: Path) -> Tags:
 
 
 def read_tags(path: Path) -> Tags:
-    """Read genre and artist. Never raises: damaged or empty files give empty tags."""
+    """Read genre and artist. Never raises: damaged or empty files give empty tags.
+
+    The built-in reader goes first; a missing genre or artist is then filled in from mutagen
+    (when installed), so a file that has only one of them still gives both.
+    """
     path = Path(path)
     suffix = path.suffix.lower()
     result = Tags()
     try:
-        size = path.stat().st_size
+        size = os.stat(extended(path)).st_size
         if size == 0:
             return result
-        with open(path, "rb") as handle:
+        with open(extended(path), "rb") as handle:
             if suffix == ".flac":
                 result = _read_flac(handle)
-            elif suffix in (".mp3", ".aac", ".wav"):
+            elif suffix == ".wav":
+                result = _read_wav(handle)
+                if not result.genre and not result.artist:  # an ID3 tag glued to the start
+                    handle.seek(0)
+                    result = _read_id3v2(handle)
+            elif suffix in (".mp3", ".aac"):
                 handle.seek(0)
                 v2 = _read_id3v2(handle)
                 result = v2
                 if is_unknown_genre(v2.genre) or not v2.artist:
                     v1 = _read_id3v1(handle, size)
-                    if is_unknown_genre(result.genre):
-                        result.genre = v1.genre
-                    if not result.artist:
-                        result.artist = v1.artist
+                    result = _merge(v2, v1)
     except (OSError, ValueError, struct.error):
         result = Tags()
-    if suffix != ".mp3" and not result.genre and not result.artist:
-        result = _read_mutagen(path)
+    if is_unknown_genre(result.genre) or not result.artist:
+        result = _merge(result, _read_mutagen(path))
     return result

@@ -106,3 +106,83 @@ class FlacEdgeCaseTests(unittest.TestCase):
         data += bytes([0x84]) + len(body).to_bytes(3, "big") + body
         tags = self._read(data)
         self.assertEqual((tags.genre, tags.artist), ("Trance", "Someone"))
+
+
+def _riff(chunks: bytes) -> bytes:
+    import struct
+    return b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks
+
+
+def _chunk(chunk_id: bytes, payload: bytes) -> bytes:
+    import struct
+    pad = b"\x00" if len(payload) & 1 else b""
+    return chunk_id + struct.pack("<I", len(payload)) + payload + pad
+
+
+class WavAndMergeTests(unittest.TestCase):
+    def _read(self, name, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / name
+            path.write_bytes(data)
+            return read_tags(path)
+
+    def test_wav_riff_info(self):
+        info = b"INFO" + _chunk(b"IART", b"Some Artist\x00") + _chunk(b"IGNR", b"Trance\x00")
+        data = _riff(_chunk(b"fmt ", b"\x00" * 16) + _chunk(b"LIST", info) + _chunk(b"data", b"\x00" * 10))
+        tags = self._read("a.wav", data)
+        self.assertEqual((tags.genre, tags.artist), ("Trance", "Some Artist"))
+
+    def test_wav_with_id3_chunk(self):
+        data = _riff(_chunk(b"fmt ", b"\x00" * 16) + _chunk(b"data", b"\x00" * 10)
+                     + _chunk(b"id3 ", id3v2("House", "DJ X")))
+        tags = self._read("a.wav", data)
+        self.assertEqual((tags.genre, tags.artist), ("House", "DJ X"))
+
+    def test_id3v2_artist_only_genre_comes_from_id3v1(self):
+        tags = self._read("a.mp3", id3v2(None, "Band") + b"\x00" * 100 + id3v1("", 31))
+        self.assertEqual((tags.genre, tags.artist), ("Trance", "Band"))
+
+    def test_multi_value_genre_uses_first_known_value(self):
+        # ID3v2.4 text frame with two NUL separated values, the first one empty-ish "Other"
+        tags = self._read("a.mp3", id3v2("Other\x00Techno", "Band", version=4, utf8=True) + b"\x00" * 50)
+        self.assertEqual(tags.genre, "Techno")
+
+    def test_damaged_frame_size_keeps_earlier_frames(self):
+        import struct
+        good = b"TPE1" + struct.pack(">I", 6) + b"\x00\x00" + b"\x00Artist"[:6]
+        bad = b"TCON" + struct.pack(">I", 99999) + b"\x00\x00" + b"\x00Rock"
+        body = good + bad
+        data = b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, (len(body) >> 7) & 0x7F, len(body) & 0x7F]) + body
+        tags = self._read("a.mp3", data)
+        self.assertEqual(tags.artist, "Artis")
+        self.assertEqual(tags.genre, "")
+
+    def test_compressed_frame_is_skipped_not_misread(self):
+        import struct
+        frame = b"TCON" + struct.pack(">I", 6) + b"\x00\x80" + b"\x00Rock!!"
+        body = frame + b"\x00" * 10
+        data = b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, 0, len(body)]) + body
+        self.assertEqual(self._read("a.mp3", data).genre, "")
+
+
+class WavBoundsTests(unittest.TestCase):
+    def _read(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.wav"
+            path.write_bytes(data)
+            return read_tags(path)
+
+    def test_chunks_after_the_riff_block_are_ignored(self):
+        info = b"INFO" + _chunk(b"IGNR", b"Trance\x00")
+        inside = _riff(_chunk(b"data", b"\x00" * 10))
+        outside = _chunk(b"LIST", info)  # appended after the declared end of the RIFF block
+        tags = self._read(inside + outside)
+        self.assertEqual(tags.genre, "")
+
+    def test_oversized_info_subchunk_is_not_misread(self):
+        import struct
+        good = _chunk(b"IART", b"Artist\x00\x00")
+        bad = b"IGNR" + struct.pack("<I", 5000) + b"Trance\x00"
+        data = _riff(_chunk(b"LIST", b"INFO" + good + bad))
+        tags = self._read(data)
+        self.assertEqual((tags.genre, tags.artist), ("", "Artist"))

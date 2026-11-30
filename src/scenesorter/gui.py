@@ -35,6 +35,7 @@ class App(tk.Tk):
         self.cancel = threading.Event()
         self.worker = None
         self.closing = False
+        self.scanning = False
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.source = tk.StringVar()
@@ -155,7 +156,9 @@ class App(tk.Tk):
                 "Move releases", "The release folders will be MOVED. Continue?"):
             return
         self.cancel.clear()
-        self.progress.configure(maximum=1, value=0)
+        self.progress.stop()
+        self.progress.configure(mode="determinate", maximum=1, value=0)
+        self.scanning = False
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
@@ -217,11 +220,23 @@ class App(tk.Tk):
                     self.write(payload)
                 elif kind == "progress":
                     done, total, message = payload
-                    self.progress.configure(maximum=max(total, 1), value=done)
+                    if total:  # moving: a real percentage
+                        if self.scanning:
+                            self.progress.stop()
+                            self.progress.configure(mode="determinate")
+                            self.scanning = False
+                        self.progress.configure(maximum=total, value=done)
+                    elif not self.scanning:  # scanning: the total is not known yet, show a moving bar
+                        self.scanning = True
+                        self.progress.configure(mode="indeterminate")
+                        self.progress.start(15)
                 elif kind == "finished":
                     for button in (self.preview_btn, self.run_btn):
                         button.configure(state="normal")
                     self.stop_btn.configure(state="disabled")
+                    self.progress.stop()
+                    self.progress.configure(mode="determinate", maximum=1, value=1 if not self.cancel.is_set() else 0)
+                    self.scanning = False
                     if self.closing:
                         self.destroy()
                         return

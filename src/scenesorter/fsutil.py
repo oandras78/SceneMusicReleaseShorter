@@ -12,10 +12,10 @@ _REPARSE_POINT = 0x400  # Windows: symbolic links, junctions, mount points
 def is_link(path: Path) -> bool:
     """Symlink or Windows junction. Links are never followed, because they can loop."""
     try:
-        if os.path.islink(path):
+        if os.path.islink(extended(path)):
             return True
         if os.name == "nt":
-            attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+            attributes = getattr(os.lstat(extended(path)), "st_file_attributes", 0)
             return bool(attributes & _REPARSE_POINT)
         return False
     except OSError:
@@ -33,3 +33,20 @@ def is_link_dir(entry: "os.DirEntry") -> bool:
         return False
     except OSError:
         return True
+
+
+def extended(path) -> str:
+    """Windows long path form (``\\\\?\\C:\\...``) for paths near the 260 character limit.
+
+    Everything else (other systems, normal length paths) is returned unchanged, so the
+    normal case never goes through this.
+    """
+    text = os.fspath(path)
+    if os.name != "nt" or text.startswith("\\\\?\\"):
+        return text
+    absolute = os.path.abspath(text)  # the length that counts is the full path, not the relative one
+    if len(absolute) < 240:
+        return text
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
