@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
@@ -108,24 +109,26 @@ def audio_files(directory: Path, limit: Optional[int] = None,
 
 
 def directory_size(directory: Path, cancel: Optional[threading.Event] = None) -> int:
+    """Bytes of everything copytree will copy: every file at every depth (links are not followed,
+    so there is no loop to guard against and no depth limit that could under-count).
+
+    Raises OSError when something cannot be read: a partial sum would look like a reliable
+    number but could be too small."""
     total = 0
-    stack = [(Path(directory), 0)]
+    stack = [Path(directory)]
     while stack:
         _check(cancel)
-        current, depth = stack.pop()
+        current = stack.pop()
         try:
             with os.scandir(extended(current)) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
-                        if depth < MAX_DEPTH and not is_link_dir(entry):
-                            stack.append((Path(entry.path), depth + 1))
+                        if not is_link_dir(entry):
+                            stack.append(Path(entry.path))
                     elif entry.is_file(follow_symlinks=False):
-                        try:
-                            total += entry.stat().st_size
-                        except OSError:
-                            continue
-        except OSError:
-            continue
+                        total += entry.stat().st_size
+        except OSError as exc:
+            raise OSError(exc.errno, f"cannot read {current}: {exc.strerror or exc}") from exc
     return total
 
 
@@ -311,8 +314,8 @@ def build_plan(config: Config, mode: str, cancel: Optional[threading.Event] = No
     for release in scan_releases(config, cancel):
         _check(cancel)
         count += 1
-        if progress and count % 25 == 0:
-            progress(count, 0, f"Scanning... {count} releases")
+        if progress:
+            progress(count, 0, f"Scanning {count}: {release.name}")
         name = release.name
         key: Optional[str]
         if mode == "letters":
@@ -424,14 +427,20 @@ def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None
         for index, item in enumerate(plan.items, 1):
             _check(cancel)
             current = item.release.name
+            verb = "Linking" if config.symlink else "Moving"
             if progress:
-                progress(index - 1, total, current)  # items finished so far
+                progress(index - 1, total, f"{verb} {current}")  # items finished so far
+
+            def note(text: str, _done=index - 1, _total=total) -> None:
+                if progress:
+                    progress(_done, _total, text)
+
             before = result.done
-            _apply(item, config, result, cancel)
+            _apply(item, config, result, cancel, note)
             if result.done > before:
                 last_done = current
             if progress:
-                progress(index, total, current)
+                progress(index, total, f"Finished {current}")
             current = ""
     except Cancelled as exc:
         _stopped(result, "Stopped by user.", exc, current, last_done, total - index + (0 if current else 1))
@@ -457,27 +466,37 @@ def _stopped(result: Result, why: str, exc: BaseException, current: str, last_do
         result.errors.append(f"{remaining} release(s) were not processed.")
 
 
-def _prune_empty(directory: Path, stop: Path) -> None:
-    """Remove folders this run created for a release that then failed (only if still empty)."""
-    while directory != stop and stop in directory.parents:
+def _missing_folders(directory: Path, stop: Path) -> List[Path]:
+    """The folders between ``stop`` and ``directory`` that do not exist yet (deepest first)."""
+    missing: List[Path] = []
+    while directory != stop and stop in directory.parents and not os.path.lexists(directory):
+        missing.append(directory)
+        directory = directory.parent
+    return missing
+
+
+def _remove_created(created: List[Path]) -> None:
+    """Remove only folders this run created (and only while they are still empty)."""
+    for directory in created:
         try:
             directory.rmdir()
         except OSError:
             return
-        directory = directory.parent
 
 
 def _apply(item: PlanItem, config: Config, result: Result,
-           cancel: Optional[threading.Event] = None) -> None:
+           cancel: Optional[threading.Event] = None, note: Optional[Callable[[str], None]] = None) -> None:
     source, target = item.release, item.target
     if not source.is_dir():
         return  # moved away together with its parent
     if os.path.lexists(target):
         result.skipped_exists += 1
         return
+    created = _missing_folders(target.parent, config.dest_root)  # what this release has to create itself
     try:
         Path(extended(target.parent)).mkdir(parents=True, exist_ok=True)
     except OSError as exc:
+        _remove_created(created)
         if _is_disk_full(exc):
             raise DiskFull(f"Disk is full while creating {target.parent}") from exc
         result.failed += 1
@@ -488,7 +507,7 @@ def _apply(item: PlanItem, config: Config, result: Result,
         if config.symlink:
             os.symlink(source.resolve(), extended(target), target_is_directory=True)
         else:
-            leftover = _move(source, target, cancel)
+            leftover = _move(source, target, cancel, note)
             if leftover:
                 result.errors.append(leftover)
         result.done += 1
@@ -498,24 +517,52 @@ def _apply(item: PlanItem, config: Config, result: Result,
     except NoRoom as exc:
         result.failed += 1
         result.errors.append(f"{source.name}: {exc}")
+    except FileExistsError:  # somebody created the target after the check: never replace it
+        result.skipped_exists += 1
     except OSError as exc:
-        note = f" {exc.leftover}" if getattr(exc, "leftover", "") else ""
+        extra = f" {exc.leftover}" if getattr(exc, "leftover", "") else ""
         if _is_disk_full(exc):
             full = DiskFull(f"Disk is full while handling {source.name}")
-            full.leftover = note.strip()
+            full.leftover = extra.strip()
             raise full from exc
         result.failed += 1
         hint = " (symbolic links need administrator rights or Developer Mode on Windows)" \
             if config.symlink and os.name == "nt" else ""
-        result.errors.append(f"{source.name}: {exc}{hint}{note}")
+        result.errors.append(f"{source.name}: {exc}{hint}{extra}")
     finally:
         if not succeeded:
-            _prune_empty(target.parent, config.dest_root)
+            _remove_created(created)
 
 
-def _copy_checking_cancel(cancel: Optional[threading.Event]):
+def _rename_no_replace(source: Path, target: Path) -> None:
+    """Rename a folder, and fail with FileExistsError if ``target`` appeared in the meantime.
+
+    Windows already refuses to rename onto an existing folder. POSIX would silently replace an
+    empty one (or, with a non-empty one, fail with a different error), so there the target is
+    first claimed with mkdir, which is atomic and fails if somebody else created it.
+    """
+    if os.name == "nt":
+        os.rename(extended(source), extended(target))
+        return
+    os.mkdir(target)  # the claim: FileExistsError if another process got there first
+    try:
+        os.rename(source, target)  # replaces only the empty folder we just made
+    except BaseException:
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_checking_cancel(cancel: Optional[threading.Event], note: Optional[Callable[[str], None]] = None):
+    last = [0.0]
+
     def copy(src, dst, **kwargs):
         _check(cancel)
+        if note and time.monotonic() - last[0] > 0.15:  # a status line, not one message per file
+            last[0] = time.monotonic()
+            note(f"Copying {Path(src).name}")
         return shutil.copy2(src, dst, **kwargs)
     return copy
 
@@ -527,7 +574,8 @@ def _remove_partial(partial: Path, exc: BaseException) -> None:
         exc.leftover = f"A half copy could not be deleted, remove this folder by hand: {partial}"  # type: ignore[attr-defined]
 
 
-def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None) -> Optional[str]:
+def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None,
+          note: Optional[Callable[[str], None]] = None) -> Optional[str]:
     """Move a release folder. Returns a warning if the copy succeeded but the source could not be removed.
 
     On the same drive this is a rename. Between drives the folder is copied into a uniquely named
@@ -538,13 +586,17 @@ def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None) 
     """
     if _same_device(source, target.parent):
         try:
-            os.rename(extended(source), extended(target))  # instant, needs no extra space
+            _rename_no_replace(source, target)  # instant, needs no extra space
             return None
         except OSError as exc:
             if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
                 raise
-    needed = directory_size(source, cancel)
+    try:
+        needed = directory_size(source, cancel)
+    except OSError as exc:  # an unreadable file would make the space check unreliable and the copy fail later
+        raise NoRoom(f"the size could not be measured ({exc}), skipped") from exc
     free = shutil.disk_usage(extended(target.parent)).free
+    needed += needed // 50  # ~2 % for cluster rounding and folder entries
     if free < needed + MIN_FREE_BYTES:
         raise NoRoom(f"not enough space to move {needed // 1024 // 1024} MB "
                      f"({free // 1024 // 1024} MB free), skipped")
@@ -552,11 +604,11 @@ def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None) 
                                     dir=extended(target.parent)))
     try:
         shutil.copytree(extended(source), partial, symlinks=True, dirs_exist_ok=True,
-                        copy_function=_copy_checking_cancel(cancel))
+                        copy_function=_copy_checking_cancel(cancel, note))
         _check(cancel)  # Stop pressed during the last file: do not finish the move
         if os.path.lexists(target):  # somebody else created it while we were copying
             raise FileExistsError(errno.EEXIST, "target appeared during the copy", str(target))
-        os.rename(partial, extended(target))
+        _rename_no_replace(partial, target)
     except BaseException as exc:  # includes Cancelled and KeyboardInterrupt; the source is still complete
         _remove_partial(partial, exc)
         raise

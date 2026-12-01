@@ -74,6 +74,8 @@ class App(tk.Tk):
 
         self.progress = ttk.Progressbar(frame, mode="determinate")
         self.progress.pack(fill="x")
+        self.status = tk.StringVar(value="Ready.")
+        ttk.Label(frame, textvariable=self.status, anchor="w").pack(fill="x", pady=(4, 0))  # what it is doing now
         self.log = ScrolledText(frame, height=16, state="disabled")
         self.log.pack(fill="both", expand=True, pady=(8, 0))
         self.after(100, self.poll)
@@ -159,6 +161,7 @@ class App(tk.Tk):
         self.progress.stop()
         self.progress.configure(mode="determinate", maximum=1, value=0)
         self.scanning = False
+        self.status.set("Starting...")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
@@ -213,36 +216,53 @@ class App(tk.Tk):
         self.destroy()
 
     def poll(self) -> None:
+        """Runs every 100 ms on the window thread and shows what the worker thread reported."""
         try:
             while True:
                 kind, payload = self.messages.get_nowait()
-                if kind == "log":
-                    self.write(payload)
-                elif kind == "progress":
-                    done, total, message = payload
-                    if total:  # moving: a real percentage
-                        if self.scanning:
-                            self.progress.stop()
-                            self.progress.configure(mode="determinate")
-                            self.scanning = False
-                        self.progress.configure(maximum=total, value=done)
-                    elif not self.scanning:  # scanning: the total is not known yet, show a moving bar
-                        self.scanning = True
-                        self.progress.configure(mode="indeterminate")
-                        self.progress.start(15)
-                elif kind == "finished":
-                    for button in (self.preview_btn, self.run_btn):
-                        button.configure(state="normal")
-                    self.stop_btn.configure(state="disabled")
-                    self.progress.stop()
-                    self.progress.configure(mode="determinate", maximum=1, value=1 if not self.cancel.is_set() else 0)
-                    self.scanning = False
-                    if self.closing:
-                        self.destroy()
-                        return
+                try:
+                    if self.handle(kind, payload):
+                        return  # the window is closing
+                except Exception as exc:  # a display problem must never stop the updates
+                    self.write(f"! display error: {exc}")
         except queue.Empty:
             pass
         self.after(100, self.poll)
+
+    def handle(self, kind: str, payload) -> bool:
+        """Show one message. Returns True when the window was closed."""
+        if kind == "log":
+            self.write(payload)
+        elif kind == "progress":
+            done, total, message = payload
+            if total:  # moving or linking: a real percentage and the current release
+                self.status.set(f"{done} of {total} finished   |   {message}")
+                if message.startswith(("Moving ", "Linking ")):  # one log line per release
+                    self.write(f"[{done + 1}/{total}] {message}")
+                if self.scanning:
+                    self.progress.stop()
+                    self.progress.configure(mode="determinate")
+                    self.scanning = False
+                self.progress.configure(maximum=total, value=done)
+            else:  # scanning: the total is not known yet, so the bar just moves
+                self.status.set(message)
+                if not self.scanning:
+                    self.scanning = True
+                    self.progress.configure(mode="indeterminate")
+                    self.progress.start(15)
+        elif kind == "finished":
+            for button in (self.preview_btn, self.run_btn):
+                button.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+            self.progress.stop()
+            stopped = self.cancel.is_set()
+            self.progress.configure(mode="determinate", maximum=1, value=0 if stopped else 1)
+            self.scanning = False
+            self.status.set("Stopped." if stopped else "Finished.")
+            if self.closing:
+                self.destroy()
+                return True
+        return False
 
 
 def main() -> int:

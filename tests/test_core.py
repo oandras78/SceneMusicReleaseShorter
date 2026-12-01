@@ -2,6 +2,7 @@ import contextlib
 import errno
 import io
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -603,3 +604,157 @@ class LateStopAndPathTests(unittest.TestCase):
         with mock.patch.object(fsutil.os, "name", "nt"), \
                 mock.patch.object(fsutil.os.path, "abspath", return_value="C:\\short"):
             self.assertEqual(fsutil.extended("short"), "short")
+
+
+class ProgressMessageTests(unittest.TestCase):
+    def test_every_release_announces_what_it_is_doing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(2):
+                make_release(root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+            seen = []
+            run(Config(source=root, modes=["letters"]), progress=lambda d, t, m: seen.append((d, t, m)))
+        scanning = [m for d, t, m in seen if t == 0]
+        self.assertEqual(len(scanning), 2)
+        self.assertTrue(all(m.startswith("Scanning ") and "Artist_Number" in m for m in scanning))
+        moving = [(d, t, m) for d, t, m in seen if m.startswith("Moving ")]
+        self.assertEqual([(d, t) for d, t, _ in moving], [(0, 2), (1, 2)])
+        self.assertIn("Artist_Number0", moving[0][2])
+
+    def test_symlink_mode_says_linking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE)
+            seen = []
+            run(Config(source=root, modes=["letters"], symlink=True), progress=lambda d, t, m: seen.append(m))
+        self.assertTrue(any(m.startswith("Linking ") for m in seen))
+
+    def test_copy_between_drives_reports_the_file_being_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            seen = []
+            with mock.patch.object(core, "_same_device", return_value=False):
+                run(Config(source=root, modes=["letters"]), progress=lambda d, t, m: seen.append(m))
+        self.assertTrue(any(m == "Copying 01.mp3" for m in seen))
+
+
+class GarbageGenreTests(unittest.TestCase):
+    def test_garbage_tag_falls_back_to_the_nfo_genre(self):
+        import struct
+        body = b"\x00" + "þÿ".encode("latin-1")  # the genre the old reader produced from a BOM
+        frame = b"TCON" + struct.pack(">I", len(body)) + b"\x00\x00" + body
+        tag = b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, 0, len(frame)]) + frame
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / SCENE
+            release.mkdir()
+            (release / "01.mp3").write_bytes(tag + b"\x00" * 100)
+            (release / "info.nfo").write_text("Genre ....: Trance\n")
+            plans, _ = run(Config(source=root, modes=["genre"], genre_fallback=True), dry_run=True)
+        self.assertEqual(plans[0].items[0].target.parent.name, "Trance")
+
+
+class SizeAndPruneTests(unittest.TestCase):
+    def test_directory_size_counts_files_deeper_than_the_scan_depth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for i in range(25):
+                path = path / f"d{i}"
+            path.mkdir(parents=True)
+            (path / "deep.bin").write_bytes(b"x" * 1000)
+            (Path(tmp) / "top.bin").write_bytes(b"x" * 10)
+            self.assertEqual(core.directory_size(Path(tmp)), 1010)
+
+    def test_free_space_check_covers_deep_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            deep = root / SCENE
+            for i in range(20):
+                deep = deep / f"d{i}"
+            deep.mkdir(parents=True)
+            (deep / "big.bin").write_bytes(b"x" * 5000)
+            usage = shutil.disk_usage(tmp)
+            tight = core.MIN_FREE_BYTES + 1000  # enough for the 100 byte mp3, not for the deep 5000 bytes
+            fake = type(usage)(usage.total, usage.used, tight)
+            with mock.patch.object(core, "_same_device", return_value=False), \
+                    mock.patch.object(core.shutil, "disk_usage", return_value=fake):
+                _, result = run(Config(source=root, modes=["letters"]))
+            self.assertEqual(result.failed, 1)
+            self.assertTrue((root / SCENE / "01.mp3").exists())
+
+    def test_existing_empty_folders_survive_a_failed_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE)
+            existing = root / "MP3-ALPHABETICAL" / "A"
+            existing.mkdir(parents=True)
+            with mock.patch.object(core, "_move", side_effect=OSError(errno.EIO, "I/O error")):
+                _, result = run(Config(source=root, modes=["letters"]))
+            self.assertEqual(result.failed, 1)
+            self.assertTrue(existing.is_dir())  # it was there before, so it is left alone
+
+    def test_only_the_missing_part_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE)
+            base = root / "MP3-ALPHABETICAL"
+            base.mkdir()  # exists already, "A" below it does not
+            with mock.patch.object(core, "_move", side_effect=OSError(errno.EIO, "I/O error")):
+                run(Config(source=root, modes=["letters"]))
+            self.assertTrue(base.is_dir())
+            self.assertFalse((base / "A").exists())
+
+
+class UnreadableAndRaceTests(unittest.TestCase):
+    def test_unreadable_folder_makes_the_size_check_fail_not_shrink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            sub = root / SCENE / "CD2"
+            sub.mkdir()
+            (sub / "02.mp3").write_bytes(b"x" * 100)
+            real_scandir = os.scandir
+
+            def scandir(path):
+                if Path(path).name == "CD2":
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_scandir(path)
+
+            with mock.patch.object(core, "_same_device", return_value=False), \
+                    mock.patch.object(core.os, "scandir", side_effect=scandir):
+                _, result = run(Config(source=root, modes=["letters"]))
+            self.assertEqual(result.failed, 1)
+            self.assertTrue(any("could not be measured" in e for e in result.errors))
+            self.assertTrue((root / SCENE / "01.mp3").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX rename semantics")
+    def test_existing_empty_target_is_not_replaced_by_the_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            target = root / "OUT" / SCENE
+            target.mkdir(parents=True)  # created by "another process" after the earlier check
+            with self.assertRaises(FileExistsError):
+                core._move(root / SCENE, target)
+            self.assertTrue((root / SCENE / "01.mp3").exists())
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_target_created_after_the_check_counts_as_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_release(root, SCENE, {"01.mp3": 100})
+            with mock.patch.object(core, "_move", side_effect=FileExistsError(errno.EEXIST, "exists")):
+                _, result = run(Config(source=root, modes=["letters"]))
+            self.assertEqual((result.skipped_exists, result.failed), (1, 0))
+
+    @unittest.skipIf(os.name == "nt", "POSIX rename semantics")
+    def test_rename_no_replace_moves_when_target_is_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").mkdir()
+            (root / "a" / "f.txt").write_text("x")
+            core._rename_no_replace(root / "a", root / "b")
+            self.assertTrue((root / "b" / "f.txt").exists())
+            self.assertFalse((root / "a").exists())

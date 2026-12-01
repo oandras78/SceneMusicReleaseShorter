@@ -50,7 +50,11 @@ class Tags:
 
 
 def is_unknown_genre(genre: Optional[str]) -> bool:
-    return (genre or "").strip().lower() in _UNKNOWN_GENRES
+    text = (genre or "").strip().lower()
+    # no letter or digit at all (garbage such as a mis-decoded byte order mark) is not a genre either
+    if text.startswith(("þÿ", "ÿþ")):  # a UTF-16 byte order mark read as latin-1
+        return True
+    return text in _UNKNOWN_GENRES or not any(ch.isalnum() for ch in text)
 
 
 def normalize_genre(raw: str) -> str:
@@ -86,6 +90,8 @@ def _decode_values(data: bytes) -> List[str]:
     if not data:
         return []
     encoding, body = data[0], data[1:]
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        encoding = 1  # a byte order mark means UTF-16, whatever the encoding byte claims (many taggers get this wrong)
     try:
         if encoding == 0:
             text = body.decode("latin-1")
@@ -97,6 +103,7 @@ def _decode_values(data: bytes) -> List[str]:
             text = body.decode("utf-8")
     except UnicodeDecodeError:
         text = body.decode("latin-1", errors="replace")
+    text = text.replace("\ufeff", "")
     return [part.strip() for part in text.split("\x00") if part.strip()]
 
 
@@ -222,9 +229,10 @@ def _read_wav(handle) -> Tags:
         if len(chunk) < 8:
             break
         chunk_id, length = chunk[:4], struct.unpack("<I", chunk[4:])[0]
-        padded = length + (length & 1)
         if position + 8 + length > riff_end:
             break  # chunk claims to reach past the end of the RIFF block: damaged, stop here
+        # the pad byte of an odd sized chunk counts only if it is still inside the block
+        padded = length + (length & 1) if position + 8 + length + (length & 1) <= riff_end else length
         if chunk_id == b"LIST" and length >= 4 and length < 1024 * 1024:
             body = handle.read(padded)
             if body[:4] == b"INFO":

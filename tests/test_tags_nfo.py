@@ -186,3 +186,46 @@ class WavBoundsTests(unittest.TestCase):
         data = _riff(_chunk(b"LIST", b"INFO" + good + bad))
         tags = self._read(data)
         self.assertEqual((tags.genre, tags.artist), ("", "Artist"))
+
+
+class ByteOrderMarkTests(unittest.TestCase):
+    def _mp3(self, genre_frame_body, version=3):
+        import struct
+        frame = b"TCON" + struct.pack(">I", len(genre_frame_body)) + b"\x00\x00" + genre_frame_body
+        data = b"ID3" + bytes([version, 0, 0]) + bytes([0, 0, (len(frame) >> 7) & 0x7F, len(frame) & 0x7F]) + frame
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.mp3"
+            path.write_bytes(data + b"\x00" * 50)
+            return read_tags(path)
+
+    def test_utf16_bom_with_latin1_encoding_byte(self):
+        # encoding byte 0 (latin-1) but the text is UTF-16BE with a BOM: used to give the genre "þÿ"
+        body = b"\x00" + b"\xfe\xff" + "Trance".encode("utf-16-be")
+        self.assertEqual(self._mp3(body).genre, "Trance")
+
+    def test_utf16_le_bom(self):
+        body = b"\x01" + b"\xff\xfe" + "House".encode("utf-16-le")
+        self.assertEqual(self._mp3(body).genre, "House")
+
+    def test_utf16be_encoding_with_bom(self):
+        body = b"\x02" + b"\xfe\xff" + "Techno".encode("utf-16-be")
+        self.assertEqual(self._mp3(body, version=4).genre, "Techno")
+
+    def test_garbage_genre_counts_as_unknown(self):
+        from scenesorter.tags import is_unknown_genre
+        self.assertTrue(is_unknown_genre("þÿ"))
+        self.assertTrue(is_unknown_genre("???"))
+        self.assertFalse(is_unknown_genre("Drum & Bass"))
+
+
+class WavPaddingTests(unittest.TestCase):
+    def test_pad_byte_outside_the_riff_block_is_not_read(self):
+        import struct
+        # odd sized last chunk whose pad byte is NOT counted in the RIFF size: must still be read
+        info = b"INFO" + b"IGNR" + struct.pack("<I", 7) + b"Trance\x00"   # 7 bytes, odd
+        chunk = b"LIST" + struct.pack("<I", len(info)) + info             # len(info) = 19, odd, no pad written
+        data = b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WAVE" + chunk
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.wav"
+            path.write_bytes(data)
+            self.assertEqual(read_tags(path).genre, "Trance")
