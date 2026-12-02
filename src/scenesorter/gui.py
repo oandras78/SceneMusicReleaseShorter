@@ -36,6 +36,8 @@ class App(tk.Tk):
         self.worker = None
         self.closing = False
         self.scanning = False
+        self.latest = None   # newest progress report of the worker, shown by poll() (older ones may be skipped)
+        self.shown = None
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.source = tk.StringVar()
@@ -78,7 +80,7 @@ class App(tk.Tk):
         ttk.Label(frame, textvariable=self.status, anchor="w").pack(fill="x", pady=(4, 0))  # what it is doing now
         self.log = ScrolledText(frame, height=16, state="disabled")
         self.log.pack(fill="both", expand=True, pady=(8, 0))
-        self.after(100, self.poll)
+        self.after(50, self.poll)
 
     def _set_icon(self) -> None:
         """Window/taskbar icon: from the exe bundle, or from assets/ when run from source."""
@@ -162,6 +164,7 @@ class App(tk.Tk):
         self.progress.configure(mode="determinate", maximum=1, value=0)
         self.scanning = False
         self.status.set("Starting...")
+        self.latest = self.shown = None
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
@@ -173,8 +176,13 @@ class App(tk.Tk):
 
     def work(self, config: Config, dry_run: bool) -> None:
         def progress(done: int, total: int, message: str) -> None:
-            self.messages.put(("progress", (done, total, message)))
+            # Only the newest report matters for the bar and the status line; replacing it is cheap
+            # and cannot flood the window thread. One log line per release is queued separately.
+            self.latest = (done, total, message)
+            if total and message.startswith(("Moving ", "Linking ")):
+                self.messages.put(("log", f"[{done + 1}/{total}] {message}"))
 
+        self.messages.put(("log", f"Scanning {config.source} ..."))
         try:
             plans, result = run(config, self.cancel, progress, dry_run)
             for plan in plans:
@@ -215,53 +223,71 @@ class App(tk.Tk):
             return
         self.destroy()
 
+    LINES_PER_TICK = 300
+
     def poll(self) -> None:
-        """Runs every 100 ms on the window thread and shows what the worker thread reported."""
+        """Runs every 50 ms on the window thread.
+
+        It never loops until the queue is empty: the worker can produce messages as fast as they are
+        consumed, and a loop that never returns to the Tk main loop means nothing is repainted
+        until the job is over. A bounded number of lines per tick keeps the window alive.
+        """
+        lines, finished = [], False
         try:
-            while True:
+            for _ in range(self.LINES_PER_TICK):
                 kind, payload = self.messages.get_nowait()
-                try:
-                    if self.handle(kind, payload):
-                        return  # the window is closing
-                except Exception as exc:  # a display problem must never stop the updates
-                    self.write(f"! display error: {exc}")
+                if kind == "log":
+                    lines.append(payload)
+                elif kind == "finished":
+                    finished = True
+                    break
         except queue.Empty:
             pass
-        self.after(100, self.poll)
+        try:
+            if lines:
+                self.write("\n".join(lines))
+            latest = self.latest
+            if latest is not None and latest is not self.shown:
+                self.shown = latest
+                self.show_progress(*latest)
+            if finished and self.finish():
+                return  # the window was closed
+        except Exception as exc:  # a display problem must never stop the updates
+            try:
+                self.write(f"! display error: {exc}")
+            except Exception:
+                pass
+        self.after(50, self.poll)
 
-    def handle(self, kind: str, payload) -> bool:
-        """Show one message. Returns True when the window was closed."""
-        if kind == "log":
-            self.write(payload)
-        elif kind == "progress":
-            done, total, message = payload
-            if total:  # moving or linking: a real percentage and the current release
-                self.status.set(f"{done} of {total} finished   |   {message}")
-                if message.startswith(("Moving ", "Linking ")):  # one log line per release
-                    self.write(f"[{done + 1}/{total}] {message}")
-                if self.scanning:
-                    self.progress.stop()
-                    self.progress.configure(mode="determinate")
-                    self.scanning = False
-                self.progress.configure(maximum=total, value=done)
-            else:  # scanning: the total is not known yet, so the bar just moves
-                self.status.set(message)
-                if not self.scanning:
-                    self.scanning = True
-                    self.progress.configure(mode="indeterminate")
-                    self.progress.start(15)
-        elif kind == "finished":
-            for button in (self.preview_btn, self.run_btn):
-                button.configure(state="normal")
-            self.stop_btn.configure(state="disabled")
-            self.progress.stop()
-            stopped = self.cancel.is_set()
-            self.progress.configure(mode="determinate", maximum=1, value=0 if stopped else 1)
-            self.scanning = False
-            self.status.set("Stopped." if stopped else "Finished.")
-            if self.closing:
-                self.destroy()
-                return True
+    def show_progress(self, done: int, total: int, message: str) -> None:
+        if total:  # moving or linking: a real percentage and the release being handled
+            self.status.set(f"{done} of {total} finished   |   {message}")
+            if self.scanning:
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+                self.scanning = False
+                self.write(f"Scan finished: {total} release(s) to handle.")
+            self.progress.configure(maximum=total, value=done)
+        else:  # scanning: the total is not known yet, so the bar just moves
+            self.status.set(message)
+            if not self.scanning:
+                self.scanning = True
+                self.progress.configure(mode="indeterminate")
+                self.progress.start(15)
+
+    def finish(self) -> bool:
+        """The worker is done. Returns True when the window was closed."""
+        for button in (self.preview_btn, self.run_btn):
+            button.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        self.progress.stop()
+        stopped = self.cancel.is_set()
+        self.progress.configure(mode="determinate", maximum=1, value=0 if stopped else 1)
+        self.scanning = False
+        self.status.set("Stopped." if stopped else "Finished.")
+        if self.closing:
+            self.destroy()
+            return True
         return False
 
 
