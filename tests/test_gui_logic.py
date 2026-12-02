@@ -88,35 +88,33 @@ class GuiLogicTests(unittest.TestCase):
         self.assertEqual(self.app.status.get(), "Finished.")
 
     def test_scanning_then_moving_updates_status_and_bar(self):
-        self.app.latest = (3, 0, "Scanning 3: Artist-Album-WEB-2012-GRP")
+        self.app.latest = (3, 0, "Searching releases... 3 found: Artist-Album-WEB-2012-GRP")
         self.app.poll()
-        self.assertEqual(self.app.status.get(), "Scanning 3: Artist-Album-WEB-2012-GRP")
+        self.assertEqual(self.app.status.get(), "Searching releases... 3 found: Artist-Album-WEB-2012-GRP")
         self.assertIn(("start", (15,), {}), self.app.progress.calls)
-        self.app.latest = (1, 40, "Copying 01.mp3")
+        self.app.latest = (10, 40, "Copying 01.mp3")
         self.app.poll()
-        self.assertEqual(self.app.status.get(), "1 of 40 finished   |   Copying 01.mp3")
-        self.assertIn(("configure", (), {"maximum": 40, "value": 1}), self.app.progress.calls)
-        self.assertIn("Scan finished: 40 release(s) to handle.", self.app.logged)
+        self.assertEqual(self.app.status.get(), "25%  (10/40)   |   Copying 01.mp3")
+        self.assertIn(("configure", (), {"maximum": 40, "value": 10}), self.app.progress.calls)
 
     def test_only_the_newest_report_is_shown(self):
         self.app.latest = (1, 10, "Moving A")
         self.app.latest = (7, 10, "Moving G")
         self.app.poll()
-        self.assertEqual(self.app.status.get(), "7 of 10 finished   |   Moving G")
+        self.assertEqual(self.app.status.get(), "70%  (7/10)   |   Moving G")
 
-    def test_worker_logs_one_line_per_release(self):
+    def test_worker_passes_the_lines_of_the_core_through_in_order(self):
         gui = self.gui
         app = self.app
         app.worker = None
-        calls = []
 
-        def fake_run(config, cancel, progress, dry_run):
-            progress(0, 2, "Moving A")
-            progress(0, 2, "Copying x.mp3")
-            progress(1, 2, "Finished A")
-            progress(1, 2, "Moving B")
-            return [], gui.core.Result() if hasattr(gui, "core") else type("R", (), {
-                "errors": [], "stopped": False, "done": 2, "skipped_exists": 0, "failed": 0})()
+        def fake_run(config, cancel, progress, dry_run, log):
+            log("Found 2 release(s).")
+            progress(0, 4, "Planning letters: A")
+            log("[1/2] A  ->  moved to MP3-ALPHABETICAL/A")
+            log("[2/2] B  ->  skipped, the target already exists")
+            progress(4, 4, "Finished B")
+            return [], type("R", (), {"errors": [], "stopped": False, "done": 1, "skipped_exists": 1, "failed": 0})()
 
         config = type("C", (), {"source": "X:\\Music"})()
         original = gui.run
@@ -129,11 +127,12 @@ class GuiLogicTests(unittest.TestCase):
         while not app.messages.empty():
             queued.append(app.messages.get())
         logs = [p for k, p in queued if k == "log"]
-        self.assertIn("[1/2] Moving A", logs)
-        self.assertIn("[2/2] Moving B", logs)
-        self.assertEqual(sum(1 for line in logs if "Moving" in line), 2)  # not one per "Copying" report
+        self.assertEqual(logs[1:5], ["Found 2 release(s).", "[1/2] A  ->  moved to MP3-ALPHABETICAL/A",
+                                     "[2/2] B  ->  skipped, the target already exists",
+                                     "Done: 1, skipped (target exists): 1, failed: 0"])
+        self.assertTrue(logs[0].startswith("Searching for releases in"))
         self.assertEqual(queued[-1][0], "finished")
-        self.assertEqual(app.latest[2], "Moving B")
+        self.assertEqual(app.latest, (4, 4, "Finished B"))
 
 
 if __name__ == "__main__":

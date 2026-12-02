@@ -186,7 +186,8 @@ class Result:
     stopped: bool = False
 
 
-ProgressFn = Callable[[int, int, str], None]
+ProgressFn = Callable[[int, int, str], None]   # (done, total, what is happening); total 0 = not known yet
+LogFn = Callable[[str], None]                  # one finished line per release, for a window or a log
 
 
 def _check(cancel: Optional[threading.Event]) -> None:
@@ -301,8 +302,22 @@ def key_year(name: str, config: Config) -> Optional[str]:
 
 # ------------------------------------------------------------------------ plan
 
+def find_releases(config: Config, cancel: Optional[threading.Event] = None,
+                  progress: Optional[ProgressFn] = None) -> List[Path]:
+    """All release folders (a quick pass that only looks at names and whether audio is present)."""
+    found: List[Path] = []
+    for release in scan_releases(config, cancel):
+        found.append(release)
+        if progress:
+            progress(len(found), 0, f"Searching releases... {len(found)} found: {release.name}")
+    return found
+
+
 def build_plan(config: Config, mode: str, cancel: Optional[threading.Event] = None,
-               progress: Optional[ProgressFn] = None) -> Plan:
+               progress: Optional[ProgressFn] = None, releases: Optional[List[Path]] = None,
+               log: Optional[LogFn] = None, log_plan: bool = False) -> Plan:
+    if releases is None:
+        releases = find_releases(config, cancel, progress)
     plan = Plan(mode=mode)
     canonical: Dict[str, str] = {}  # same key in different letter case -> one folder
     out_root = config.dest_root / MODES[mode]
@@ -310,12 +325,11 @@ def build_plan(config: Config, mode: str, cancel: Optional[threading.Event] = No
     def canon(value: str) -> str:
         return canonical.setdefault(value.lower(), value)
 
-    count = 0
-    for release in scan_releases(config, cancel):
+    total = len(releases)
+    for count, release in enumerate(releases, 1):
         _check(cancel)
-        count += 1
         if progress:
-            progress(count, 0, f"Scanning {count}: {release.name}")
+            progress(count - 1, total, f"Planning {mode}: {release.name}")
         name = release.name
         key: Optional[str]
         if mode == "letters":
@@ -333,16 +347,27 @@ def build_plan(config: Config, mode: str, cancel: Optional[threading.Event] = No
         elif mode == "genre":
             key = _genre_key(release, config, plan, cancel)
             if key is None:
+                if log and log_plan:
+                    log(f"[{count}/{total}] {name}  ->  skipped, no genre found")
                 continue
         else:  # artist
             key = _artist_key(release, plan, cancel)
             if key is None:
+                if log and log_plan:
+                    log(f"[{count}/{total}] {name}  ->  skipped, no artist found")
                 continue
         if key is None:
             plan.unmatched += 1
+            if log and log_plan:
+                log(f"[{count}/{total}] {name}  ->  skipped, no matching info for '{mode}'")
             continue
         folder = out_root / canon(key) if key else out_root
         plan.items.append(PlanItem(release=release, target=folder / name, mode=mode))
+        if log and log_plan:
+            log(f"[{count}/{total}] {name}  ->  {MODES[mode]}{os.sep}{canon(key)}" if key
+                else f"[{count}/{total}] {name}  ->  {MODES[mode]}")
+    if progress:
+        progress(total, total, f"Planned {mode}")
     return plan
 
 
@@ -413,7 +438,8 @@ def free_space_ok(path: Path) -> Tuple[bool, int]:
 
 
 def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None,
-            progress: Optional[ProgressFn] = None, result: Optional[Result] = None) -> Result:
+            progress: Optional[ProgressFn] = None, result: Optional[Result] = None,
+            log: Optional[LogFn] = None) -> Result:
     result = result or Result()
     total = len(plan.items)
     index = 0
@@ -435,10 +461,12 @@ def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None
                 if progress:
                     progress(_done, _total, text)
 
-            before = result.done
+            before = (result.done, result.skipped_exists, result.failed, len(result.errors))
             _apply(item, config, result, cancel, note)
-            if result.done > before:
+            if result.done > before[0]:
                 last_done = current
+            if log:
+                log(f"[{index}/{total}] {current}  ->  {_outcome(item, config, result, before)}")
             if progress:
                 progress(index, total, f"Finished {current}")
             current = ""
@@ -450,6 +478,24 @@ def execute(plan: Plan, config: Config, cancel: Optional[threading.Event] = None
         result.stopped = True
         result.errors.append(f"STOPPED: {exc}" + (f" {exc.leftover}" if getattr(exc, "leftover", "") else ""))
     return result
+
+
+def _outcome(item: PlanItem, config: Config, result: Result, before: tuple) -> str:
+    """What happened to one release, in a few words, for the log."""
+    if result.done > before[0]:
+        try:
+            where = item.target.parent.relative_to(config.dest_root)
+        except ValueError:
+            where = item.target.parent
+        text = f"{'linked' if config.symlink else 'moved'} to {where}"
+        if len(result.errors) > before[3]:
+            text += f" (note: {result.errors[-1]})"
+        return text
+    if result.skipped_exists > before[1]:
+        return "skipped, the target already exists"
+    if result.failed > before[2]:
+        return f"FAILED: {result.errors[-1] if len(result.errors) > before[3] else 'see the messages'}"
+    return "nothing to do"
 
 
 def _stopped(result: Result, why: str, exc: BaseException, current: str, last_done: str, remaining: int) -> None:
@@ -623,14 +669,43 @@ def _move(source: Path, target: Path, cancel: Optional[threading.Event] = None,
 
 
 def run(config: Config, cancel: Optional[threading.Event] = None, progress: Optional[ProgressFn] = None,
-        dry_run: bool = False) -> Tuple[List[Plan], Result]:
-    """Plan (and unless dry_run, execute) every selected mode."""
+        dry_run: bool = False, log: Optional[LogFn] = None) -> Tuple[List[Plan], Result]:
+    """Plan (and unless dry_run, execute) every selected mode.
+
+    ``progress`` reports the whole job as one bar: for every mode N steps of planning and, when
+    something is really changed, N steps of moving (N = releases found). ``log`` gets one line
+    per release, as it happens.
+    """
     config.validate()
     plans: List[Plan] = []
     result = Result()
-    for mode in config.modes:
+    modes = list(config.modes)
+    releases: Optional[List[Path]] = None
+    n = 0
+    per_mode = overall = 0
+
+    def stage(base: int, size: int) -> Optional[ProgressFn]:
+        if not progress:
+            return None
+
+        def report(done: int, total: int, message: str) -> None:
+            if total == 0 or overall == 0:
+                progress(done, 0, message)  # searching: the size of the job is not known yet
+            else:
+                progress(min(base + done * size // total, overall), overall, message)
+        return report
+
+    for index, mode in enumerate(modes):
         try:
-            plan = build_plan(config, mode, cancel, progress)
+            if releases is None:
+                releases = find_releases(config, cancel, stage(0, 0))
+                if index == 0:
+                    n = len(releases)
+                    per_mode = n * (1 if dry_run else 2)
+                    overall = per_mode * len(modes)
+                    if log:
+                        log(f"Found {n} release(s)." if n else "No releases found.")
+            plan = build_plan(config, mode, cancel, stage(index * per_mode, n), releases, log, log_plan=dry_run)
         except (Cancelled, KeyboardInterrupt) as exc:
             result.stopped = True
             result.errors.append("Stopped by user." if isinstance(exc, Cancelled) else "Interrupted (Ctrl+C).")
@@ -641,7 +716,11 @@ def run(config: Config, cancel: Optional[threading.Event] = None, progress: Opti
         plans.append(plan)
         if dry_run:
             continue
-        execute(plan, config, cancel, progress, result)
+        if log and len(modes) > 1:
+            log(f"--- mode: {mode} ---")
+        execute(plan, config, cancel, stage(index * per_mode + n, n), result, log)
         if result.stopped:
             break
+        if not config.symlink:
+            releases = None  # the folders moved: look again for the next mode
     return plans, result

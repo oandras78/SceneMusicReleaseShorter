@@ -550,8 +550,10 @@ class StartupAndNestingTests(unittest.TestCase):
             make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
         seen = []
         run(Config(source=self.root, modes=["letters"]), progress=lambda d, t, m: seen.append((d, t)) if t else None)
-        self.assertEqual(seen[0], (0, 3))      # nothing finished when the first item starts
-        self.assertEqual(seen[-1], (3, 3))     # 100% only after the last one is done
+        self.assertEqual(seen[0], (0, 6))      # one bar for everything: 3 releases planned + 3 moved
+        self.assertEqual(seen[-1], (6, 6))     # 100% only after the last one is done
+        done = [d for d, _ in seen]
+        self.assertEqual(done, sorted(done))   # never goes backwards
 
     def test_ctrl_c_while_planning_is_reported(self):
         make_release(self.root, SCENE)
@@ -616,9 +618,9 @@ class ProgressMessageTests(unittest.TestCase):
             run(Config(source=root, modes=["letters"]), progress=lambda d, t, m: seen.append((d, t, m)))
         scanning = [m for d, t, m in seen if t == 0]
         self.assertEqual(len(scanning), 2)
-        self.assertTrue(all(m.startswith("Scanning ") and "Artist_Number" in m for m in scanning))
+        self.assertTrue(all(m.startswith("Searching releases") and "Artist_Number" in m for m in scanning))
         moving = [(d, t, m) for d, t, m in seen if m.startswith("Moving ")]
-        self.assertEqual([(d, t) for d, t, _ in moving], [(0, 2), (1, 2)])
+        self.assertEqual([(d, t) for d, t, _ in moving], [(2, 4), (3, 4)])  # after 2 planning steps
         self.assertIn("Artist_Number0", moving[0][2])
 
     def test_symlink_mode_says_linking(self):
@@ -758,3 +760,66 @@ class UnreadableAndRaceTests(unittest.TestCase):
             core._rename_no_replace(root / "a", root / "b")
             self.assertTrue((root / "b" / "f.txt").exists())
             self.assertFalse((root / "a").exists())
+
+
+class LiveLogTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_every_release_gets_a_line_with_its_outcome(self):
+        for i in range(3):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        lines = []
+        run(Config(source=self.root, modes=["letters"]), log=lines.append)
+        self.assertEqual(lines[0], "Found 3 release(s).")
+        moved = [line for line in lines if "moved to" in line]
+        self.assertEqual(len(moved), 3)
+        self.assertTrue(moved[0].startswith("[1/3] Artist_Number0-Album_Title-WEB-2012-GRP  ->  moved to MP3-ALPHABETICAL"))
+        self.assertTrue(moved[2].startswith("[3/3] "))
+
+    def test_skipped_and_failed_releases_are_named_in_the_log(self):
+        make_release(self.root, "Artist_Number0-Album_Title-WEB-2012-GRP")
+        make_release(self.root, "Artist_Number1-Album_Title-WEB-2012-GRP")
+        existing = self.root / "MP3-ALPHABETICAL" / "A" / "Artist_Number0-Album_Title-WEB-2012-GRP"
+        existing.mkdir(parents=True)
+        real_move = core._move
+
+        def move(source, target, *args, **kwargs):
+            if source.name.startswith("Artist_Number1"):
+                raise OSError(errno.EIO, "I/O error")
+            return real_move(source, target, *args, **kwargs)
+
+        lines = []
+        with mock.patch.object(core, "_move", side_effect=move):
+            run(Config(source=self.root, modes=["letters"]), log=lines.append)
+        text = "\n".join(lines)
+        self.assertIn("Number0-Album_Title-WEB-2012-GRP  ->  skipped, the target already exists", text)
+        self.assertIn("Number1-Album_Title-WEB-2012-GRP  ->  FAILED:", text)
+        self.assertIn("I/O error", text)
+
+    def test_preview_logs_the_planned_target_of_each_release_live(self):
+        make_release(self.root, "Artist_Number0-Album_Title-WEB-2012-GRP")
+        lines = []
+        run(Config(source=self.root, modes=["year"]), dry_run=True, log=lines.append)
+        self.assertTrue(any(line.endswith("->  MP3-YEAR" + os.sep + "2012") for line in lines), lines)
+
+    def test_bar_covers_all_modes(self):
+        for i in range(2):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        seen = []
+        run(Config(source=self.root, modes=["letters", "year"], symlink=True), progress=lambda d, t, m: seen.append((d, t)) if t else None)
+        self.assertEqual({t for _, t in seen}, {8})  # 2 modes x (2 planned + 2 moved)
+        self.assertEqual(seen[-1], (8, 8))
+        done = [d for d, _ in seen]
+        self.assertEqual(done, sorted(done))
+
+    def test_preview_bar_has_one_step_per_release_and_mode(self):
+        for i in range(4):
+            make_release(self.root, f"Artist_Number{i}-Album_Title-WEB-2012-GRP")
+        seen = []
+        run(Config(source=self.root, modes=["letters"]), dry_run=True,
+            progress=lambda d, t, m: seen.append((d, t)) if t else None)
+        self.assertEqual(seen[0], (0, 4))
+        self.assertEqual(seen[-1], (4, 4))

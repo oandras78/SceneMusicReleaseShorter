@@ -177,37 +177,30 @@ class App(tk.Tk):
     def work(self, config: Config, dry_run: bool) -> None:
         def progress(done: int, total: int, message: str) -> None:
             # Only the newest report matters for the bar and the status line; replacing it is cheap
-            # and cannot flood the window thread. One log line per release is queued separately.
+            # and cannot flood the window thread.
             self.latest = (done, total, message)
-            if total and message.startswith(("Moving ", "Linking ")):
-                self.messages.put(("log", f"[{done + 1}/{total}] {message}"))
 
-        self.messages.put(("log", f"Scanning {config.source} ..."))
+        def log(line: str) -> None:
+            self.messages.put(("log", line))  # one line per release, shown in order
+
+        log(f"Searching for releases in {config.source} ...")
         try:
-            plans, result = run(config, self.cancel, progress, dry_run)
+            plans, result = run(config, self.cancel, progress, dry_run, log)
             for plan in plans:
-                self.messages.put(("log", f"[{plan.mode}] {len(plan.items)} release(s), "
-                                          f"{plan.unmatched} without matching info"))
-                for warning in plan.warnings:
-                    self.messages.put(("log", f"! {warning}"))
-                if dry_run:
-                    for item in plan.items[:200]:
-                        self.messages.put(("log", f"  {item.release.name}  ->  {item.target.parent.name}"))
-                    if len(plan.items) > 200:
-                        self.messages.put(("log", f"  ... and {len(plan.items) - 200} more"))
+                log(f"[{plan.mode}] {len(plan.items)} release(s), {plan.unmatched} without matching info")
             for error in result.errors:
-                self.messages.put(("log", f"! {error}"))
+                log(f"! {error}")
             if dry_run:
                 if result.stopped:
-                    self.messages.put(("log", "Preview stopped, it is incomplete. Nothing was changed."))
+                    log("Preview stopped, it is incomplete. Nothing was changed.")
                 else:
-                    self.messages.put(("log", "Preview only, nothing was changed."))
+                    log("Preview only, nothing was changed.")
             else:
                 prefix = "STOPPED. " if result.stopped else ""
-                self.messages.put(("log", f"{prefix}Done: {result.done}, skipped (target exists): "
-                                          f"{result.skipped_exists}, failed: {result.failed}"))
+                log(f"{prefix}Done: {result.done}, skipped (target exists): "
+                    f"{result.skipped_exists}, failed: {result.failed}")
         except Exception as exc:  # show it instead of dying silently
-            self.messages.put(("log", f"! {exc}"))
+            log(f"! {exc}")
         self.messages.put(("finished", None))
 
     def on_close(self) -> None:
@@ -260,15 +253,15 @@ class App(tk.Tk):
         self.after(50, self.poll)
 
     def show_progress(self, done: int, total: int, message: str) -> None:
-        if total:  # moving or linking: a real percentage and the release being handled
-            self.status.set(f"{done} of {total} finished   |   {message}")
+        if total:  # the whole job is one bar: planning and moving of every release and mode
+            percent = min(100, done * 100 // total)
+            self.status.set(f"{percent}%  ({done}/{total})   |   {message}")
             if self.scanning:
                 self.progress.stop()
                 self.progress.configure(mode="determinate")
                 self.scanning = False
-                self.write(f"Scan finished: {total} release(s) to handle.")
             self.progress.configure(maximum=total, value=done)
-        else:  # scanning: the total is not known yet, so the bar just moves
+        else:  # still searching: the size of the job is not known yet, so the bar just moves
             self.status.set(message)
             if not self.scanning:
                 self.scanning = True
