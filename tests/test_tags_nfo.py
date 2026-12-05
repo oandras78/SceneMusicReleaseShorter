@@ -229,3 +229,26 @@ class WavPaddingTests(unittest.TestCase):
             path = Path(tmp) / "a.wav"
             path.write_bytes(data)
             self.assertEqual(read_tags(path).genre, "Trance")
+
+
+class StrayByteTests(unittest.TestCase):
+    """Real file: Kazdoura-Markab (Habibi Funk 037): UTF-16 text followed by an odd extra byte."""
+
+    def test_utf16_text_with_a_stray_trailing_byte(self):
+        from scenesorter.tags import _decode_values
+        self.assertEqual(_decode_values(b"\x01\xfe\xff\x00K\x00a\x00z\x00d\x00o\x00u\x00r\x00a\x00\x00\x00"), ["Kazdoura"])
+        self.assertEqual(_decode_values(b"\x01\xfe\xff\x00A\x00l\x00t\x00e\x00r\x00n\x00a\x00t\x00i\x00v\x00e\x00\x00\x00"),
+                         ["Alternative"])
+
+    def test_whole_file_gives_genre_and_artist(self):
+        import struct
+        def frame(fid, text):
+            body = b"\x01\xfe\xff" + text.encode("utf-16-be") + b"\x00\x00\x00"  # odd length
+            return fid + struct.pack(">I", len(body)) + b"\x00\x00" + body
+        tag = frame(b"TCON", "Alternative") + frame(b"TPE1", "Kazdoura")
+        data = b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, (len(tag) >> 7) & 0x7F, len(tag) & 0x7F]) + tag + b"\x00" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "01.mp3"
+            path.write_bytes(data)
+            tags = read_tags(path)
+        self.assertEqual((tags.genre, tags.artist), ("Alternative", "Kazdoura"))

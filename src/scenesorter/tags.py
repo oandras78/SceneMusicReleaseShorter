@@ -92,6 +92,8 @@ def _decode_values(data: bytes) -> List[str]:
     encoding, body = data[0], data[1:]
     if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
         encoding = 1  # a byte order mark means UTF-16, whatever the encoding byte claims (many taggers get this wrong)
+    if encoding in (1, 2):
+        body = body[:len(body) & ~1]  # a stray byte after the terminator (seen in the wild) would break UTF-16
     try:
         if encoding == 0:
             text = body.decode("latin-1")
@@ -102,7 +104,7 @@ def _decode_values(data: bytes) -> List[str]:
         else:
             text = body.decode("utf-8")
     except UnicodeDecodeError:
-        text = body.decode("latin-1", errors="replace")
+        text = body.decode("utf-16" if encoding in (1, 2) else "latin-1", errors="replace")
     text = text.replace("\ufeff", "")
     return [part.strip() for part in text.split("\x00") if part.strip()]
 

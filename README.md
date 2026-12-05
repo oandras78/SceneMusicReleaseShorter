@@ -72,7 +72,7 @@ Manual command (after `pip install pyinstaller`):
 pyinstaller --onefile --windowed --name SceneMp3Sorter --paths src launcher_gui.py
 ```
 
-On GitHub, the *build-windows-exe* workflow builds them too: run it from the Actions tab, or push a tag like `v2.24`
+On GitHub, the *build-windows-exe* workflow builds them too: run it from the Actions tab, or push a tag like `v2.28`
 and the exes are attached to the release.
 
 ## Use
